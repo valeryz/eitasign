@@ -1,0 +1,6 @@
+# build outputs
+target/
+build/
+*.o
+*.elf
+*.uf2

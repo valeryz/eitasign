@@ -1,0 +1,4 @@
+[submodule "eita-evm"]
+	path = eita-evm
+	url = git@github.com:valeryz/eita-evm.git
+	branch = main
