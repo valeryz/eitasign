@@ -1,0 +1,22 @@
+[package]
+name = "eita-selftest"
+version = "0.1.0"
+edition = "2021"
+description = "Runs the Eita EVM's self-test on a bao1x board and logs the result"
+
+# Deliberately minimal: a self-test needs the log server and nothing else. The
+# usual bao1x app dependencies (bio-lib, usb, the HAL) would add build surface
+# for no benefit here — and bio-lib does not currently resolve.
+[dependencies]
+xous = "0.9.70"
+log = "0.4"
+log-server = { package = "xous-api-log", version = "0.1.69" }
+
+[build-dependencies]
+cc = "1"
+
+# A panic on a signing device is a refusal, not something to unwind from — and
+# unwinding also drags in .eh_frame / .gcc_except_table, whose sizes shift the
+# section layout the detached-app image format depends on.
+[profile.release]
+panic = "abort"

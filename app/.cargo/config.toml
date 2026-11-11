@@ -1,0 +1,14 @@
+[build]
+target = "riscv32imac-unknown-xous-elf"
+
+# The detached-app image format (xous-app-uf2 -> IniF) maps flash pages
+# directly, so every loadable section's virtual offset within a page must equal
+# its offset in the file. With C objects contributing .data/.bss, the default
+# layout drifts by one page ("IniF page offsets must align: 43c90 <> 297d90"),
+# so ask the linker to keep segments page-aligned.
+[target.riscv32imac-unknown-xous-elf]
+rustflags = [
+  "-C", "link-arg=-zmax-page-size=4096",
+  "-C", "link-arg=-zcommon-page-size=4096",
+  "-C", "link-arg=-T../app/tls-last.x",
+]
