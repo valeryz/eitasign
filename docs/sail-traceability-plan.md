@@ -7,6 +7,10 @@ International) rather than about a machine model we wrote ourselves.
 Written 2026-11-23. Numbers are measured from the tree; estimates are focused
 engineering weeks and are flagged where they are guesses.
 
+The project-independent version of this method — the chain, the prior art, the
+estimating rates and the gotchas — is `~/shift/riscv-proof-traceability.md`.
+This file is its instantiation for Eita on bao1x.
+
 ## The chain today
 
 ```
