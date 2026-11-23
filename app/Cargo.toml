@@ -7,10 +7,16 @@ description = "Runs the Eita EVM's self-test on a bao1x board and logs the resul
 # Deliberately minimal: a self-test needs the log server and nothing else. The
 # usual bao1x app dependencies (bio-lib, usb, the HAL) would add build surface
 # for no benefit here — and bio-lib does not currently resolve.
+# Pinned EXACTLY to the versions the kernel tree vendors — `cargo xtask dabao`
+# at v0.10.0 verifies its in-tree ./xous-rs, ./xous-ipc and ./api/xous-api-log
+# against registry 0.9.70 / 0.10.10 / 0.1.69. A caret range silently resolved
+# one patch ahead (0.9.71 / 0.10.11 / 0.1.70), and these are the syscall and
+# log-server IPC surfaces: a skew there is a hang on boot, not a build error.
 [dependencies]
-xous = "0.9.70"
+xous = "=0.9.70"
 log = "0.4"
-log-server = { package = "xous-api-log", version = "0.1.69" }
+log-server = { package = "xous-api-log", version = "=0.1.69" }
+xous-ipc = "=0.10.10"
 
 [build-dependencies]
 cc = "1"

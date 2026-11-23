@@ -50,6 +50,7 @@ dependencies = [
  "log",
  "xous",
  "xous-api-log",
+ "xous-ipc",
 ]
 
 [[package]]
@@ -363,18 +364,18 @@ dependencies = [
 
 [[package]]
 name = "xous"
-version = "0.9.71"
+version = "0.9.70"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673f8f1b380ca7f3efe808b87cb48c4dac72aed03d235337d5593ddc0d00ff93"
+checksum = "8076e0a642623e94fcfa795dc1e5409715a6f9f842b019c5afffc87efe8d76f8"
 dependencies = [
  "lazy_static",
 ]
 
 [[package]]
 name = "xous-api-log"
-version = "0.1.70"
+version = "0.1.69"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a6e6b758cd16110ddabc52285ce4743822bd4484b641fca72e37888a3594852"
+checksum = "cc00f06eb68245d2f277a9f0a5d29ff9d7cc3d5b88a62d85e1f094a79aa7ee95"
 dependencies = [
  "log",
  "num-derive",
@@ -385,9 +386,9 @@ dependencies = [
 
 [[package]]
 name = "xous-ipc"
-version = "0.10.11"
+version = "0.10.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bf372fe20c7298e22d2387cd779fdd894ceef66546d976ab73544f21082dedb"
+checksum = "77dea39ef1a9a4bbfce9a07ab0321915c4e8af31f01f09e7520d5f4ac8224130"
 dependencies = [
  "bitflags",
  "rkyv",
