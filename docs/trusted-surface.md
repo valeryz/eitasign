@@ -104,6 +104,7 @@ what the AsmCore program means. See §4.
 | `wit_verify.c` | header hash, RLP field extraction, header chain, code hash | one-bit changes to a block hash and to a claimed state root are caught |
 | `wit_mpt.c` | the Merkle-Patricia walk | 8 structural test groups, **mutation-tested**: 11 of 12 single-line mutations of the checks fail at least one test; `make -C app/host mutants` |
 | `wit_host.c` | the 15 callbacks, the refusal latch | compiled for both targets; the state-access callbacks are **not yet exercised by a run** |
+| `wit_tx.c` | EIP-1559 transaction encoding and the signing hash | **the chain's own hashes** (`make -C app/host tx`): five real mainnet type-2 transactions re-encoded to the transaction hash the network recorded — a 4-entry/9-key access list, a contract creation, 1 KB of calldata, and empty-calldata/empty-list. Mutation-tested: **8 of 8 killed** |
 | `wit_create.c` | CREATE/CREATE2 address derivation, and describing a deployment | **external vectors only** (`make -C app/host create`): EIP-1014's seven published CREATE2 examples, and five real mainnet deployments whose address the chain recorded in a receipt — nonces 0, 218 (the first needing RLP's `0x81`) and 1378 (the first needing two bytes). Mutation-tested: 5 of 6 killed, the sixth redundant by construction and noted at its site |
 | `wit_host.c` | the CALL family: gas plan, per-kind context, value transfer, revert | 20 test groups against a **scripted** `eita_run` (`make -C app/host call`): the gas plan term by term against the emitted formulas, all four kinds' address/caller/callvalue, static inheritance, the depth refusal, a reverting sub-frame's storage/log/balance/gas rollback, the caller's own OOG, the balance fail-fast, and every refusal path. The *frame management* is production code; the *bytecode* is not — no real program has run through a sub-call on either target |
 
@@ -169,6 +170,21 @@ on a dabao board. That is **seven programs**, not a test suite: the engine's
    - the latching discipline itself: that `access_gas` and the world hooks use
      the proved formula is now true, but nothing *forces* a future callback to
      do the same;
+   - **that the signature follows the display.** The device signs what it
+     ENCODES from the transaction's fields, not a byte string the producer
+     sent, so display and signature are one object by construction rather than
+     two paths that can disagree — and canonical encoding stops being a
+     parsing problem. What remains trusted is that **no other code path hashes
+     anything signable**: `witness.h`'s raw `wit_tx` blob is documented as
+     cross-check-only (`wit_tx_crosscheck`), but that is a comment, not a
+     type. A `keystore_sign(hash)` taking an arbitrary 32 bytes would make it
+     easy to undo;
+   - **the transaction types not implemented.** Only EIP-1559 (type 2). Legacy
+     (with EIP-155's different chain-id folding), EIP-2930, EIP-4844 blob and
+     EIP-7702 set-code transactions are each a different field list and are
+     refused by name, which is a product limitation rather than a risk — but a
+     *silently* unsupported type would be a risk, so each must stay a named
+     refusal;
    - **what a described deployment leaves out.** `wit_create.c` derives the
      address and hashes the initcode, both on-device and both externally
      tested — but the constructor is NOT run, so its storage writes, logs,

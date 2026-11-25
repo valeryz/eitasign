@@ -49,6 +49,7 @@ const char *wit_status_str(WitStatus s) {
     case WIT_E_TOO_BIG:        return "the transaction's working set is too large for this device";
     case WIT_E_FORK:           return "this device does not implement that fork";
     case WIT_E_UNSUPPORTED:    return "the transaction uses a feature this device cannot evaluate yet";
+    case WIT_E_TX_MISMATCH:    return "the transaction's bytes and fields disagree";
     case WIT_E_NOT_IMPLEMENTED: return "this device cannot yet check that witness";
     case WIT_E_DEPTH:          return "the transaction nests calls deeper than this device can evaluate";
     case WIT_E_NO_FRAMES:      return "this device has no room to evaluate a sub-call";

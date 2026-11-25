@@ -156,6 +156,8 @@ typedef enum {
     WIT_E_TOO_BIG,          /* the bundle's working set exceeds what we budgeted */
     WIT_E_FORK,             /* a fork this host does not implement (see wit_host.h) */
     WIT_E_UNSUPPORTED,      /* an opcode path this host does not implement yet */
+    WIT_E_TX_MISMATCH,      /* the producer's raw transaction bytes disagree with the
+                               fields the device encoded and would sign */
     WIT_E_NOT_IMPLEMENTED,  /* a CHECK is not written yet — distinct from a check that
                                FAILED, so a half-built verifier can never read as a
                                pass and can never be mistaken for one */
@@ -327,7 +329,18 @@ WitStatus wit_find_slot(const WitBundle *b, uint32_t account, const u256_t *key,
 WitStatus wit_find_code(const WitBundle *b, uint32_t account,
                         const uint8_t **code, uint64_t *len);
 WitStatus wit_find_block_hash(const WitBundle *b, uint64_t number, u256_t *out);
-/* The candidate transaction, as the bytes the user is being asked to sign. */
+/* The producer's raw copy of the candidate transaction.
+ *
+ * **These bytes are NOT what the device signs**, and nothing may hash them to
+ * produce a signature. The device signs what it ENCODES from the transaction's
+ * fields (`wit_tx.h`), so that the thing displayed and the thing signed are
+ * one object rather than two paths that can disagree.
+ *
+ * The only legitimate use of this copy is `wit_tx_crosscheck`: re-encode,
+ * compare, refuse on a difference. Carrying it as a second SOURCE would
+ * reintroduce exactly the problem the encoder removes. (The field predates
+ * that decision, which is why this comment is here rather than the field
+ * being gone — a future version should carry the fields instead.) */
 WitStatus wit_tx(const WitBundle *b, const uint8_t **tx, uint32_t *len);
 
 #ifdef __cplusplus
