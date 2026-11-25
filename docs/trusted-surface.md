@@ -103,7 +103,8 @@ what the AsmCore program means. See §4.
 | `witness.c` | structural validation, binary-search lookups | 7 test groups: alignment, canonical order, duplicates, index ranges, truncation, the unverified-read refusal |
 | `wit_verify.c` | header hash, RLP field extraction, header chain, code hash | one-bit changes to a block hash and to a claimed state root are caught |
 | `wit_mpt.c` | the Merkle-Patricia walk | 8 structural test groups, **mutation-tested**: 11 of 12 single-line mutations of the checks fail at least one test; `make -C app/host mutants` |
-| `wit_host.c` | the 15 callbacks, the refusal latch | compiled for both targets; **not yet exercised by a run** |
+| `wit_host.c` | the 15 callbacks, the refusal latch | compiled for both targets; the state-access callbacks are **not yet exercised by a run** |
+| `wit_host.c` | the CALL family: gas plan, per-kind context, value transfer, revert | 20 test groups against a **scripted** `eita_run` (`make -C app/host call`): the gas plan term by term against the emitted formulas, all four kinds' address/caller/callvalue, static inheritance, the depth refusal, a reverting sub-frame's storage/log/balance/gas rollback, the caller's own OOG, the balance fail-fast, and every refusal path. The *frame management* is production code; the *bytecode* is not — no real program has run through a sub-call on either target |
 
 The mutation result is the load-bearing claim here, and its history is the
 reason to keep it: the first version of the MPT tests passed while killing only
@@ -166,7 +167,22 @@ on a dabao board. That is **seven programs**, not a test suite: the engine's
      it;
    - the latching discipline itself: that `access_gas` and the world hooks use
      the proved formula is now true, but nothing *forces* a future callback to
-     do the same.
+     do the same;
+   - the **mutable balance overlay** (`WitHost.balances`). Balances are the one
+     piece of world state the host writes, because a CALL with value has to
+     move ether and the bundle is read-only. It is seeded from the proved
+     balances and journaled with `EITA_J_BALANCE`, but "every read goes through
+     `balance_of` rather than `WitAccount.balance`" is a convention, and a
+     future callback that reads the bundle field directly would see a stale
+     balance with nothing complaining;
+   - that `WIT_MAX_DEPTH` frames fit the device. The bound is 6 and the pool is
+     the caller's; nothing checks the pool against the actual heap, and the
+     nested `eita_run` recursion's C stack usage has **not** been measured on
+     hardware;
+   - the precompile refusal is an address RANGE (0x01–0x11 and 0x100), not the
+     running fork's `Call.precompiles` table. It over-refuses on Berlin, which
+     is safe, but it is a hand-maintained list that a future precompile at a
+     new address would not be on.
 
 6. **MPT conformance — much narrower than it was.** `test_mpt_conformance.c`
    reproduces **25 published trie roots** from `ethereum/tests` (secure-trie

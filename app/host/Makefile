@@ -17,8 +17,8 @@ RV32_CC    ?= riscv64-elf-gcc
 RV32_FLAGS ?= -march=rv32imac -mabi=ilp32 -O2 -ffreestanding -Wall -Wextra \
               -Wno-unused-function -DEITA_RV32 -DEITA_NO_LEAN_WRAPPER
 
-.PHONY: test rv32 all mutants clean
-all: test rv32
+.PHONY: test conformance call rv32 all mutants clean
+all: test conformance call rv32
 
 # Mutation testing, because "the tests pass" is not evidence that a proof
 # verifier rejects forgeries. The first version of the MPT tests passed while
@@ -35,9 +35,39 @@ SRCS := witness.c wit_verify.c wit_mpt.c
 build/test_witness: test_witness.c $(SRCS) $(LEANC)/keccak.c witness.h | build
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ test_witness.c $(SRCS) $(LEANC)/keccak.c
 
-# wit_host.c is not in the test binary (it needs the engine's storage path), so
-# it is at least COMPILED here, for both targets. A header-only change that
-# breaks it should not wait for a board.
+# Conformance, which `test` cannot provide: the builder and the verifier share
+# an author, so the tries test_witness.c builds would satisfy both halves of a
+# shared misunderstanding of Ethereum's encoding. The vectors here come from
+# ethereum/tests' published trie roots and from one real mainnet eth_getProof,
+# with provenance in test_mpt_vectors.h. Needs no network at run time.
+conformance: build/test_mpt_conformance
+	./build/test_mpt_conformance
+
+build/test_mpt_conformance: test_mpt_conformance.c test_mpt_support.h \
+                            test_mpt_vectors.h $(SRCS) $(LEANC)/keccak.c witness.h | build
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ test_mpt_conformance.c $(SRCS) $(LEANC)/keccak.c
+
+# The CALL family in wit_host.c, against a SCRIPTED engine: `eita_run` is
+# replaced by a C function that does to the child frame what a contract would
+# (SSTORE through the real callback, log, revert, run out of gas, nest), so the
+# frame management — the gas plan, the per-kind context, the value transfer,
+# the journal slice a reverting child gives back — is tested against the real
+# storage_host.c effect path, the real TxState journal and the real emitted gas
+# formulas. Everything but the bytecode is production code.
+call: build/test_wit_call
+	./build/test_wit_call
+
+ENGINE_SRCS := $(EVM)/storage_host.c $(EVM)/tx_state.c $(EVM)/world_slots.c \
+               $(EVM)/generated/storage_effect.c $(EVM)/generated/host.c \
+               $(EVM)/eita_compute.c
+
+build/test_wit_call: test_wit_call.c wit_host.c wit_host.h $(SRCS) \
+                     $(ENGINE_SRCS) $(LEANC)/keccak.c | build
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ test_wit_call.c wit_host.c $(SRCS) \
+	      $(ENGINE_SRCS) $(LEANC)/keccak.c
+
+# wit_host.c is also COMPILED for both targets, so a header-only change that
+# breaks the cross build does not wait for a board.
 rv32: | build
 	$(RV32_CC) $(RV32_FLAGS) $(INC) -I$(EVM)/rv32/include -c witness.c    -o build/witness-rv32.o
 	$(RV32_CC) $(RV32_FLAGS) $(INC) -I$(EVM)/rv32/include -c wit_verify.c -o build/wit_verify-rv32.o

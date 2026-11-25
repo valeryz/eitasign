@@ -44,6 +44,15 @@
  * with a cast. That is what lets this layer add a context without upstream
  * growing a user-data field.
  *
+ * ## Sub-calls
+ *
+ * `cb_call` implements the CALL family by recursing into `eita_run` on a frame
+ * taken from a caller-supplied pool (`wit_host_frames`). The gas plan, the
+ * per-kind context, the value transfer and the reverting frame's journal slice
+ * are all `Evm.Frontier.Vm.Call`'s, term by term — see wit_host.c, which
+ * names the spec function beside each one. CREATE/CREATE2 and SELFDESTRUCT
+ * still refuse; wit_host.c says what each would need.
+ *
  * ## Fork scope
  *
  * The world hooks must return the fork's access gas, and the historical
@@ -90,6 +99,61 @@ extern "C" {
  * Berlin and London, the two earliest forks it actually supports.) */
 #define WIT_FORK_MIN_BERLIN 10u
 
+/* ------------------------------------------------------------------------- *
+ * Sub-call frames
+ *
+ * `cb_call` runs the child by recursing into `eita_run` on a second
+ * `EvmState`, so every nested frame needs its own state, stack, memory and
+ * valid-JUMPDEST map. None of that can be allocated on demand — the engine
+ * never grows `memory` (`memory_cap` is a hard ceiling whose breach is
+ * out-of-gas, `AsmCore.memExpandInstrs`) and the device has no heap to spare —
+ * so the caller hands over a POOL and the depth bound is the pool's length.
+ *
+ * ## The bound, and why it is this small
+ *
+ * The EVM's own limit is 1024 (`Evm.Frontier.Vm.Call.maxDepth`), and at that
+ * limit a call FAILS: the caller is charged the access fee, gets its forwarded
+ * gas back and pushes 0. Our bound is a different thing — the device cannot
+ * EVALUATE the call — so exceeding it is `WIT_E_DEPTH`, a refusal. The two
+ * must never be conflated: "this call failed" is a claim about Ethereum, and
+ * we would be making it up.
+ *
+ * A frame costs, at worst:
+ *
+ *   stack       1024 * 32  = 32768 B   (the engine's hard `cmp x23, #1024`)
+ *   jumpdests   code_size  <= 24576 B  (EIP-170's max contract size)
+ *   memory      caller's choice
+ *   EvmState               =   624 B
+ *
+ * so ~58 KiB plus memory per frame. The Xous userspace heap is 512 KiB by
+ * default and the witness bundle is already in it, which puts the ceiling at
+ * WIT_MAX_DEPTH = 6 — and 6 is also above what the transactions a hardware
+ * wallet signs actually reach: a plain transfer nests 0, an ERC-20 approve +
+ * router hop 2, a Uniswap V2 swap through the router 3-4. A caller with a
+ * tighter budget passes a shorter pool; the effective bound is the shorter of
+ * the two. Raising the ceiling is a one-line change here plus a bigger pool —
+ * and, past 1024, would need `Call.maxDepth` emitted (see wit_host.c).
+ * ------------------------------------------------------------------------- */
+#define WIT_MAX_DEPTH    6u
+#define WIT_FRAME_STACK  1024u     /* EvmState.stack entries; not negotiable */
+
+/* One frame. `st` MUST be first, so `(EvmState *)f == &f->st` and a frame can
+ * be handed anywhere an `EvmState *` is wanted.
+ *
+ * The caller fills `stack` / `memory` / `memory_cap` / `jumpdests` /
+ * `jumpdests_cap` and leaves the rest zero; `wit_host_frames` zeroes `memory`
+ * once and the host keeps it zeroed between frames from then on (EVM memory
+ * reads as zero where nothing wrote). */
+typedef struct WitFrame {
+    EvmState  st;
+    u256_t   *stack;           /* WIT_FRAME_STACK entries */
+    uint8_t  *memory;
+    uint64_t  memory_cap;
+    uint8_t  *jumpdests;       /* at least the largest code this frame may run */
+    uint64_t  jumpdests_cap;
+    uint64_t  memory_dirty;    /* host-owned: bytes of `memory` to re-zero on reuse */
+} WitFrame;
+
 typedef struct WitHost {
     /* MUST be first: cb_ctx is this pointer, and the storage path reads it as
      * a TxArena *. */
@@ -105,8 +169,29 @@ typedef struct WitHost {
      * reported is the reason that actually stopped the evaluation. */
     WitStatus        refusal;
 
+    /* --- sub-call frames (wit_host_frames) ------------------------------ */
+    WitFrame        *frames;     /* NULL until wit_host_frames; frames[d] is depth d+1 */
+    uint32_t         n_frames;
+    uint32_t         depth;      /* the running frame's depth; 0 = top level */
+
+    /* The MUTABLE balances, one per bundle account, indexed by the witness
+     * account index (which is already a dense id — see wit_host.c's `learn`).
+     *
+     * The bundle is read-only, so a value transfer has nowhere to land in it;
+     * and `TxState` holds the accessed sets, transient storage, refunds and
+     * the created set, but NOT balances — the Lisp host keeps those in its own
+     * world, which is exactly the thing a signing device does not have. So the
+     * overlay lives here, seeded from the proved balances at init, journaled
+     * with `EITA_J_BALANCE` on every change, and read by BALANCE /
+     * SELFBALANCE / the dead-account test instead of `WitAccount.balance`.
+     * NULL means no transfer can happen, and a value-bearing call refuses. */
+    u256_t          *balances;
+    uint32_t         n_balances;
+
     /* counters, for the confirmation screen and for tests */
     uint64_t         n_sload, n_sstore, n_faults, n_logs;
+    uint64_t         n_calls, n_creates;
+    uint32_t         max_depth;  /* the deepest frame actually entered */
 } WitHost;
 
 /* Wire up `eita_sh_g`, the vtable and the slot tables for one transaction.
@@ -122,14 +207,38 @@ WitStatus wit_host_init(WitHost *H, const WitBundle *w, TxState *ts, ws_world *w
                         LogEntry *logs, uint64_t log_cap,
                         uint8_t *log_blob, uint64_t log_blob_cap);
 
+/* Install the sub-call frame pool and the mutable balance overlay. Until this
+ * is called, CALL / CALLCODE / DELEGATECALL / STATICCALL refuse with
+ * WIT_E_NO_FRAMES rather than evaluating a call the device has no room for.
+ *
+ * `frames` must have `n_frames` entries, each with `stack` (WIT_FRAME_STACK
+ * u256s), `memory` + `memory_cap` and `jumpdests` + `jumpdests_cap` filled in.
+ * `balances` must have at least one entry per bundle account; it is seeded
+ * from the bundle here, so call this after wit_host_init and before any run.
+ *
+ * Returns WIT_E_TOO_BIG if `n_frames` exceeds WIT_MAX_DEPTH or `n_balances` is
+ * short of the bundle's account count, WIT_E_NO_FRAMES on a NULL pool. */
+WitStatus wit_host_frames(WitHost *H, WitFrame *frames, uint32_t n_frames,
+                          u256_t *balances, uint32_t n_balances);
+
 /* Install `state->cb` / `state->cb_ctx` and point the host at this frame.
  * Call once per frame, before eita_run: the refusal path needs the frame whose
  * gas_left it is about to exhaust. */
 void wit_host_bind_frame(WitHost *H, EvmState *state);
 
 /* Install the account's code and address into a frame, with code pointing
- * straight into the bundle (already padded — see witness.h). */
-WitStatus wit_host_set_code(WitHost *H, EvmState *state, const u256_t *addr);
+ * straight into the bundle (already padded — see witness.h), and build the
+ * frame's valid-JUMPDEST map.
+ *
+ * Takes a WitFrame, not a bare EvmState, because the map needs somewhere to
+ * live: JUMP/JUMPI load `EvmState.jumpdests` unconditionally and index it by
+ * pc, so a frame set up without one faults on a near-null address. The map is
+ * DERIVED (eita_jumpdest_map, EELS get_valid_jump_destinations) and must never
+ * come from the bundle — a producer-supplied map could make an invalid jump
+ * look valid, which is far worse than a refusal.
+ *
+ * Returns WIT_E_TOO_BIG if the code does not fit `f->jumpdests_cap`. */
+WitStatus wit_host_set_code(WitHost *H, WitFrame *f, const u256_t *addr);
 
 /* After eita_run: the outcome, with a refusal distinguished from a revert.
  * Returns WIT_OK when the run is a genuine EVM outcome (success OR revert) and

@@ -59,7 +59,7 @@
  * verifier, so a shared misunderstanding of Ethereum's encoding would have
  * satisfied both. `test_mpt_conformance.c` closes that, two ways:
  *
- * * **25 published trie roots** from `ethereum/tests` (`TrieTests/*.json`,
+ * * **25 published trie roots** from `ethereum/tests` (`TrieTests`,
  *   including the secure-trie variants whose keys are keccak hashes, as ours
  *   are) are reproduced by the test's forward encoder — and that encoder is
  *   compared byte for byte against `test_mpt_support.h`'s wherever both can

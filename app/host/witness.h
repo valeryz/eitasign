@@ -159,6 +159,17 @@ typedef enum {
     WIT_E_NOT_IMPLEMENTED,  /* a CHECK is not written yet — distinct from a check that
                                FAILED, so a half-built verifier can never read as a
                                pass and can never be mistaken for one */
+
+    /* sub-call frames (wit_host.c). Appended, never reordered. */
+    WIT_E_DEPTH,            /* calls nest deeper than the frame budget — OUR bound, not
+                               the EVM's 1024, which makes a call FAIL rather than
+                               making the device unable to evaluate it */
+    WIT_E_NO_FRAMES,        /* a sub-call with no frame pool or balance overlay installed */
+    WIT_E_PRECOMPILE,       /* a call to a precompiled contract's address */
+    WIT_E_DELEGATION,       /* the callee is an EIP-7702 delegation designator */
+    WIT_E_NO_CREATE,        /* CREATE / CREATE2 — see wit_host.c's cb_create */
+    WIT_E_NO_SELFDESTRUCT,  /* SELFDESTRUCT — see wit_host.c's cb_selfdestruct */
+    WIT_E_REVERT,           /* a reverting frame's state could not be fully restored */
 } WitStatus;
 
 /* A human-readable reason, for the confirmation screen. Never NULL. */

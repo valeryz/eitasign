@@ -31,6 +31,12 @@
 #include <string.h>
 
 void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
+/* The engine's own valid-JUMPDEST scan (eita_compute.c): out[pc] = 1 iff
+ * code[pc] is JUMPDEST and pc is not inside a PUSH immediate. The ONE copy —
+ * writing a second one here would be a second reading of EELS
+ * get_valid_jump_destinations, and a jump map that is subtly wrong lets the
+ * device run a program Ethereum would not. */
+void eita_jumpdest_map(const uint8_t *code, uint64_t len, uint8_t *out);
 
 /* The one host, for the hooks that take no context (see the header). */
 static WitHost *g_host;
@@ -38,6 +44,50 @@ static WitHost *g_host;
 /* ---- helpers ----------------------------------------------------------- */
 
 static void u256_zero(u256_t *v) { v->limb[0] = v->limb[1] = v->limb[2] = v->limb[3] = 0; }
+
+static int u256_is_zero(const u256_t *v) {
+    return (v->limb[0] | v->limb[1] | v->limb[2] | v->limb[3]) == 0;
+}
+
+/* a < b, unsigned, most significant limb first. */
+static int u256_lt(const u256_t *a, const u256_t *b) {
+    for (int i = 3; i >= 0; i--)
+        if (a->limb[i] != b->limb[i]) return a->limb[i] < b->limb[i];
+    return 0;
+}
+
+/* a -= b. The caller must have checked b <= a (the EVM's own balance test). */
+static void u256_sub_into(u256_t *a, const u256_t *b) {
+    uint64_t borrow = 0;
+    for (int i = 0; i < 4; i++) {
+        uint64_t x = a->limb[i], y = b->limb[i];
+        uint64_t d = x - y;
+        uint64_t nb = (x < y);
+        uint64_t e = d - borrow;
+        nb |= (d < borrow);
+        a->limb[i] = e;
+        borrow = nb;
+    }
+}
+
+/* a += b; returns 1 on wrap past 2^256. */
+static int u256_add_into(u256_t *a, const u256_t *b) {
+    uint64_t carry = 0;
+    for (int i = 0; i < 4; i++) {
+        uint64_t x = a->limb[i], y = b->limb[i];
+        uint64_t s = x + y;
+        uint64_t c = (s < x);
+        uint64_t t = s + carry;
+        c |= (t < s);
+        a->limb[i] = t;
+        carry = c;
+    }
+    return carry != 0;
+}
+
+/* Nat subtraction, truncated at zero — the same `eita_c_sub` the emitted gas
+ * formulas use (c/generated/host.c), so a charge can never wrap. */
+static uint64_t sat_sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
 
 /* 32 big-endian bytes as the engine's four little-endian limbs. */
 static void u256_from_be(const uint8_t be[32], u256_t *out) {
@@ -91,6 +141,40 @@ static const WitAccount *account_of(WitHost *H, const u256_t *addr, uint32_t *in
     WitStatus st = wit_find_account(H->w, &a, index, &acct);
     if (st != WIT_OK) { latch(H, st); return NULL; }
     return acct;
+}
+
+/* ---- balances: the one piece of world state this host MUTATES ---------- */
+
+/* The live balance of a bundle account. With no overlay installed nothing can
+ * have changed it, so the proved value IS the live one. */
+static const u256_t *balance_of(const WitHost *H, uint32_t index, const WitAccount *a) {
+    return (H->balances && index < H->n_balances) ? &H->balances[index] : &a->balance;
+}
+
+/* EELS `is_account_dead` (`Evm.Frontier.Vm.Call.isDead`): absent from the
+ * trie, or present with nonce, balance and code all zero. The balance read is
+ * the LIVE one, because `Call.newAcct` tests `env.state` — the world as it is
+ * at the call, not as the bundle was proved. */
+static int is_dead(const WitHost *H, uint32_t index, const WitAccount *a, uint64_t code_len) {
+    if (a->flags & WIT_ACCT_EMPTY) return 1;    /* proved EXCLUDED (wit_mpt.c) */
+    if (a->nonce) return 0;
+    if (!u256_is_zero(balance_of(H, index, a))) return 0;
+    return code_len == 0;
+}
+
+/* Append an `EITA_J_BALANCE` entry: the journal type whose replay is the
+ * host's (tx_state.h's registry, type 2). Bounds-checked rather than
+ * abort()ed — `jpush` in tx_state.c dies on overflow, which a signing device
+ * must not do when it can refuse instead. */
+static WitStatus journal_balance(WitHost *H, const u256_t *addr, const u256_t *old) {
+    TxArena *ar = &H->ar;
+    if (ar->journal_cap && ar->journal_count >= ar->journal_cap) return WIT_E_TOO_BIG;
+    JournalEntry *j = &ar->journal_data[ar->journal_count++];
+    j->entry_type = EITA_J_BALANCE;
+    j->addr    = *addr;
+    u256_zero(&j->key);
+    j->old_val = *old;
+    return WIT_OK;
 }
 
 /* ---- the storage seam: learn and fault -------------------------------- */
@@ -169,12 +253,16 @@ static uint64_t cb_tstore(void *ctx, const u256_t *slot, const u256_t *val) {
     return 100u;                      /* EIP-1153 TSTORE */
 }
 
+/* BALANCE and SELFBALANCE (the latter passes EvmState.address) read the live
+ * overlay, not the proved field: a CALL that moved value must be visible to
+ * the frame that moved it. */
 static uint64_t cb_balance(void *ctx, const u256_t *addr, u256_t *out) {
     WitHost *H = (WitHost *)ctx;
     u256_t a; addr_norm(addr, &a);
-    const WitAccount *acct = account_of(H, addr, NULL);
+    uint32_t index = 0;
+    const WitAccount *acct = account_of(H, addr, &index);
     if (!acct) { u256_zero(out); return refuse_gas(H, H->refusal); }
-    *out = acct->balance;
+    *out = *balance_of(H, index, acct);
     return access_gas(H, &a);
 }
 
@@ -194,12 +282,21 @@ static uint64_t cb_ext_code_size(void *ctx, const u256_t *addr, uint64_t *out) {
 static uint64_t cb_ext_code_hash(void *ctx, const u256_t *addr, u256_t *out) {
     WitHost *H = (WitHost *)ctx;
     u256_t a; addr_norm(addr, &a);
-    const WitAccount *acct = account_of(H, addr, NULL);
+    uint32_t index = 0;
+    const WitAccount *acct = account_of(H, addr, &index);
     if (!acct) { u256_zero(out); return refuse_gas(H, H->refusal); }
-    /* EXTCODEHASH of a non-existent account is zero, of an existing one its
-     * codeHash. The bundle distinguishes the two with WIT_ACCT_EMPTY, proved
-     * absent — which is why "not carried" cannot be read as "absent". */
-    if (acct->flags & WIT_ACCT_EMPTY) u256_zero(out);
+    /* EELS: `if account == EMPTY_ACCOUNT: 0 else keccak(code)`, and
+     * EMPTY_ACCOUNT covers an account that is in the trie but has nonce,
+     * balance and code all zero — not only one proved absent. (This tested
+     * `WIT_ACCT_EMPTY` alone until the balance overlay arrived, which made the
+     * difference observable: a transfer into an empty account changes its
+     * EXTCODEHASH from 0 to keccak("").) The bundle distinguishes absent from
+     * not-carried with WIT_ACCT_EMPTY, which is why "not carried" cannot be
+     * read as "absent". */
+    const uint8_t *code; uint64_t clen;
+    WitStatus st = wit_find_code(H->w, index, &code, &clen);
+    if (st != WIT_OK) { u256_zero(out); return refuse_gas(H, st); }
+    if (is_dead(H, index, acct, clen)) u256_zero(out);
     else *out = acct->code_hash;
     return access_gas(H, &a);
 }
@@ -266,28 +363,409 @@ static void cb_keccak256(const uint8_t *data, uint64_t len, u256_t *out) {
     u256_from_be(h, out);
 }
 
-/* Sub-calls, creation and selfdestruct recurse into the interpreter and need
- * their own frame management (depth, the 63/64 rule, value transfer, a
- * reverting frame's journal slice). Not implemented yet, and REFUSED rather
- * than approximated: a transaction whose effect depends on a sub-call we did
- * not run is a transaction we cannot describe. A top-level token transfer —
- * the first case this device needs — makes none. */
-static int cb_call(void *ctx, struct CallParams *p, struct CallResult *r) {
-    WitHost *H = (WitHost *)ctx;
-    (void)p; (void)r;
-    latch(H, WIT_E_UNSUPPORTED);
+/* ---- the CALL family --------------------------------------------------- *
+ *
+ * `OpInstrs.callFamilyCore` has already popped the arguments, charged the
+ * memory expansion for both ranges, synced pc/gas_left/sp into `EvmState` and
+ * filled `CallParams`. After we return it copies `CallResult.output` into
+ * `returndata` and into the caller's memory, pushes `success & 0xff`, and
+ * charges `CallResult.gas_used` with `subs x22, x22, x0 ; b.lo _eita_oog`.
+ *
+ * Everything between those two points is `Evm.Frontier.Vm.Call.start` /
+ * `.childMsg` / `.resume`, and each step below names the piece it is.
+ *
+ * NOTE the gadget never looks at our int return value. A refusal therefore has
+ * to be written into `CallResult`, which is also why `CallResult` must be
+ * cleared on every path: the gadget zeroes only `CallParams.salt`, so a
+ * callback that returns without writing it hands the gadget an uninitialised
+ * output pointer. */
+
+enum { WIT_K_CALL = 0, WIT_K_CALLCODE = 1, WIT_K_DELEGATECALL = 2, WIT_K_STATICCALL = 3 };
+
+/* A charge the caller cannot pay, so the gadget's `b.lo _eita_oog` fires. See
+ * witness.h on why `gas_left + 1` rather than a sentinel; the UINT64_MAX case
+ * cannot be made to borrow, and there `gas_left` itself drains the frame. */
+static uint64_t unpayable(const WitHost *H) {
+    uint64_t g = H->state ? H->state->gas_left : 0;
+    return g == UINT64_MAX ? g : g + 1u;
+}
+
+static int call_refuse(WitHost *H, struct CallResult *r, WitStatus s) {
+    latch(H, s);
+    memset(r, 0, sizeof *r);
+    r->gas_used = unpayable(H);
     return -1;
 }
+
+/* The precompile addresses of every fork this host accepts: 0x01..0x11 and
+ * Osaka's 0x100 (`Evm.Frontier.Vm.Call.precompiles`). A precompile runs native
+ * code the device does not carry, so calling one is a refusal.
+ *
+ * The whole union is refused rather than the running fork's own table: on
+ * Berlin, 0x0a..0x11 are not precompiles and this over-refuses them — which
+ * costs nothing, because no contract lives at those addresses, and the
+ * alternative error (treating a real address as a precompile, or a precompile
+ * as a real address) would run the wrong program. */
+static int is_precompile_addr(const u256_t *a) {
+    if (a->limb[1] | a->limb[2] | a->limb[3]) return 0;
+    uint64_t lo = a->limb[0];
+    return (lo >= 1u && lo <= 0x11u) || lo == 0x100u;
+}
+
+/* What a frame must put back if it reverts. The journal slice is the
+ * authority; the log region is ours, and nothing journals it. */
+typedef struct {
+    uint64_t journal;
+    uint64_t log_count;
+    uint8_t *log_blob_ptr;
+} WitMark;
+
+static void mark(const WitHost *H, WitMark *m) {
+    m->journal      = H->ar.journal_count;
+    m->log_count    = H->ar.log_count;
+    m->log_blob_ptr = H->ar.log_blob_ptr;
+}
+
+/* Restore everything a reverting frame touched, back to `m`.
+ *
+ * The one revert path: `eita_sh_revert_storage` replays the host-owned SSTORE
+ * entries natively, this replays the host-owned balance entries over the SAME
+ * slice (two reverse passes over disjoint entry types compose to one, because
+ * each entry holds an absolute old value for its own key), and
+ * `eita_ts_revert` then does the native types and rewinds `journal_count`
+ * last — the order tx_state.h's "Journaling and revert" requires. Type 3
+ * (selfdestruct) cannot appear: cb_selfdestruct refuses. */
+static void frame_revert(WitHost *H, const WitMark *m) {
+    eita_sh_revert_storage(&H->ar, m->journal);
+
+    /* A type-0 entry eita_sh_revert_storage could not key is left as it was
+     * instead of being retyped to EITA_J_SSTORE_DONE: its `lookup` reads only
+     * the direct-mapped (addr -> id) cache in `eita_sh_g`, so an eviction
+     * makes it `continue` past a slot that then silently keeps the reverted
+     * frame's value. Refuse rather than show state we failed to roll back. */
+    for (uint64_t n = H->ar.journal_count; n > m->journal; n--) {
+        if (H->ar.journal_data[n - 1].entry_type == EITA_J_SSTORE) {
+            latch(H, WIT_E_REVERT);
+            break;
+        }
+    }
+
+    for (uint64_t n = H->ar.journal_count; n > m->journal; n--) {
+        JournalEntry *j = &H->ar.journal_data[n - 1];
+        if (j->entry_type != EITA_J_BALANCE) continue;
+        uint32_t index = 0;
+        const WitAccount *a = account_of(H, &j->addr, &index);
+        if (!a || !H->balances || index >= H->n_balances) { latch(H, WIT_E_REVERT); continue; }
+        H->balances[index] = j->old_val;
+    }
+
+    eita_ts_revert(H->ts, &H->ar, m->journal);
+
+    /* The logs of a reverted frame never happened. They are the effect
+     * renderer's material, so leaving them would describe a transfer that the
+     * chain will not make. */
+    H->ar.log_count    = m->log_count;
+    H->ar.log_blob_ptr = m->log_blob_ptr;
+}
+
+/* `Evm.Frontier.Vm.Call.childMsg`: the child's frame. `code` is always the
+ * POPPED address's (`codeOf`); the ADDRESS the frame runs as is `target k self
+ * to` — the parent's for CALLCODE and DELEGATECALL, which is precisely what
+ * makes their storage the parent's, since the storage path keys on
+ * EvmState.address. */
+static WitStatus frame_setup(WitHost *H, WitFrame *f, const EvmState *parent,
+                            const struct CallParams *p, int kind,
+                            const u256_t *self, const u256_t *to,
+                            uint32_t to_index, uint64_t gas) {
+    if (!f->stack || !f->memory || !f->jumpdests) return WIT_E_NO_FRAMES;
+
+    const uint8_t *code; uint64_t code_len;
+    WitStatus st = wit_find_code(H->w, to_index, &code, &code_len);
+    if (st != WIT_OK) return st;
+    if (code_len > f->jumpdests_cap) return WIT_E_TOO_BIG;
+
+    EvmState *c = &f->st;
+    memset(c, 0, sizeof *c);
+
+    /* block- and tx-level env: one value per transaction, inherited whole */
+    c->origin          = parent->origin;
+    c->gasprice        = parent->gasprice;
+    c->chainid         = parent->chainid;
+    c->coinbase        = parent->coinbase;
+    c->timestamp       = parent->timestamp;
+    c->block_number    = parent->block_number;
+    c->gaslimit        = parent->gaslimit;
+    c->basefee         = parent->basefee;
+    c->prev_randao     = parent->prev_randao;
+    c->blob_hashes     = parent->blob_hashes;
+    c->blob_hash_count = parent->blob_hash_count;
+    c->blob_base_fee   = parent->blob_base_fee;
+
+    switch (kind) {
+    case WIT_K_CALL:                        /* callee's address, storage and code */
+        c->address = *to;   c->caller = *self;          c->callvalue = p->value; break;
+    case WIT_K_CALLCODE:                    /* callee's CODE, parent's address and storage */
+        c->address = *self; c->caller = *self;          c->callvalue = p->value; break;
+    case WIT_K_DELEGATECALL:                /* …and the parent's caller and callvalue */
+        c->address = *self; c->caller = parent->caller; c->callvalue = parent->callvalue; break;
+    default:                                /* STATICCALL: a CALL with no value */
+        c->address = *to;   c->caller = *self;          u256_zero(&c->callvalue); break;
+    }
+
+    /* EIP-214. A static frame's children stay static, whatever opcode entered
+     * them: `isStatic := kind = .staticcall || evm.message.isStatic`. The
+     * gadget puts only the opcode's own flag in CallParams.staticp, so the
+     * inheritance is ours — without it a STATICCALL's sub-CALL could SSTORE. */
+    c->staticp = (uint8_t)((kind == WIT_K_STATICCALL || p->staticp || parent->staticp) ? 1 : 0);
+
+    c->code      = code;                    /* already padded 31 bytes: witness.h */
+    c->code_size = code_len;
+    eita_jumpdest_map(code, code_len, f->jumpdests);
+    c->jumpdests = f->jumpdests;
+
+    c->calldata      = p->input;            /* already state->memory + offset */
+    c->calldata_size = p->input_len;
+
+    c->stack       = f->stack;
+    c->memory      = f->memory;
+    c->memory_cap  = f->memory_cap;
+    c->gas_left    = gas;
+    /* EVM memory reads as zero wherever nothing wrote it, so a reused frame's
+     * memory has to be cleared — but only as far as the last tenant got.
+     * wit_host_frames zeroed it once; memory_size covers every write, because
+     * the expansion gadget raises it before any store. */
+    if (f->memory_dirty) {
+        uint64_t n = f->memory_dirty > f->memory_cap ? f->memory_cap : f->memory_dirty;
+        memset(f->memory, 0, (size_t)n);
+        f->memory_dirty = 0;
+    }
+    /* output stays NULL/0: an exceptional halt writes neither, which is how
+     * "ran out of gas" is told apart from "REVERT with no data" — both set
+     * halted and reverted. */
+    return WIT_OK;
+}
+
+static int cb_call(void *ctx, struct CallParams *p, struct CallResult *r) {
+    WitHost  *H      = (WitHost *)ctx;
+    EvmState *parent = H->state;
+    H->n_calls++;
+    memset(r, 0, sizeof *r);
+
+    /* A refusal latched in an earlier frame must not be papered over by a
+     * sub-call that happens to succeed: the latch is the whole transaction's. */
+    if (H->refusal != WIT_OK) return call_refuse(H, r, H->refusal);
+    if (!parent) return call_refuse(H, r, WIT_E_NO_FRAMES);
+
+    const int kind = p->kind;
+    if (kind < WIT_K_CALL || kind > WIT_K_STATICCALL)
+        return call_refuse(H, r, WIT_E_UNSUPPORTED);   /* cb_create's kinds, misrouted */
+
+    /* ---- the callee ---------------------------------------------------- */
+    u256_t to; addr_norm(&p->addr, &to);
+    if (is_precompile_addr(&to)) return call_refuse(H, r, WIT_E_PRECOMPILE);
+
+    uint32_t to_index = 0;
+    const WitAccount *to_acct = account_of(H, &to, &to_index);
+    if (!to_acct) return call_refuse(H, r, H->refusal);
+
+    const uint8_t *to_code; uint64_t to_code_len;
+    WitStatus st = wit_find_code(H->w, to_index, &to_code, &to_code_len);
+    if (st != WIT_OK) return call_refuse(H, r, st);
+
+    /* EIP-7702. A delegation designator (`Evm.Prague.State.parseDelegation`:
+     * 23 bytes, ef 01 00 ‖ address) makes the child run the DELEGATE's code
+     * and adds `delegatedCost` to the charge. Neither is implemented, and
+     * eita_spec_call_extra_gas has no delegated term at all — the proved
+     * formula takes it as 0 (docs/trusted-surface.md §1). So this refuses
+     * rather than executing the designator's own bytes, which is what running
+     * it as ordinary code would do. */
+    if (to_code_len == 23 && to_code[0] == 0xefu && to_code[1] == 0x01u && to_code[2] == 0x00u)
+        return call_refuse(H, r, WIT_E_DELEGATION);
+
+    /* ---- the gas plan: Call.start, from the PROVED formulas ------------ *
+     *
+     *   cold          eita_ts_access_addr warms `to` and returns 1 if it was
+     *                 cold — the journaled EIP-2929 set, so a revert un-warms
+     *   value_nonzero CALL or CALLCODE with a non-zero value (Call.valueFee);
+     *                 DELEGATECALL inherits its value and STATICCALL has none,
+     *                 so neither ever pays the surcharge
+     *   new_acct      a CALL moving value to a dead account (Call.newAcct at
+     *                 EIP-161, which Berlin is past)
+     *   extra         = callGasPlan.charge   (PROVED: Evm.CL.GasEmitCall)
+     *   stipend       = callGasPlan.stipend  (PROVED, and free to the callee)
+     *   forward       = min(requested, retain_63_64(avail - extra))
+     *                 = Berlin.capForward gasArg (avail - charge)
+     *
+     * `avail` is state->gas_left, which the gadget synced AFTER charging the
+     * memory expansion — exactly `Call.start`'s `evm.gasLeft`. */
+    uint64_t fork  = H->w->h->fork;
+    uint64_t cold  = eita_ts_access_addr(H->ts, &H->ar, &to) == 1 ? 1u : 0u;
+    uint64_t value_nonzero =
+        ((kind == WIT_K_CALL || kind == WIT_K_CALLCODE) && !u256_is_zero(&p->value)) ? 1u : 0u;
+    uint64_t new_acct =
+        (kind == WIT_K_CALL && !u256_is_zero(&p->value) &&
+         is_dead(H, to_index, to_acct, to_code_len)) ? 1u : 0u;
+
+    uint64_t extra   = eita_spec_call_extra_gas(cold, value_nonzero, new_acct, fork);
+    uint64_t stipend = eita_spec_call_stipend_gas(value_nonzero);
+    uint64_t avail   = parent->gas_left;
+
+    /* `if evm.gasLeft < p.charge + p.forward then .halt` — and since the cap
+     * is taken over `avail - charge`, that is exactly `avail < charge`. An
+     * EXCEPTIONAL HALT OF THE CALLER, not a refusal: the EVM really does run
+     * out of gas here, so latch nothing and let the gadget's out-of-gas path
+     * consume the frame. */
+    if (avail < extra) { r->gas_used = unpayable(H); return 0; }
+
+    uint64_t cap     = eita_spec_retain_63_64(avail - extra, fork);
+    uint64_t forward = p->gas < cap ? p->gas : cap;
+
+    /* ---- the caller, and the balance fail-fast ------------------------- */
+    u256_t self; addr_norm(&parent->address, &self);
+    uint32_t self_index = 0;
+    const WitAccount *self_acct = account_of(H, &self, &self_index);
+    if (!self_acct) return call_refuse(H, r, H->refusal);
+
+    /* `if vf ∧ balance self < value then .done` — the call FAILS (push 0) and
+     * the caller gets `forward + stipend` back, so its net charge is
+     * `charge - stipend`. Not a refusal: this is an outcome Ethereum has, and
+     * it is tested BEFORE the frame budget so that a call the EVM would have
+     * failed anyway does not come back as "this device cannot evaluate it". */
+    if (value_nonzero && u256_lt(balance_of(H, self_index, self_acct), &p->value)) {
+        r->gas_used = sat_sub(extra, stipend);
+        return 0;
+    }
+
+    /* ---- the frame budget --------------------------------------------- *
+     *
+     * Our bound, and a REFUSAL rather than a failure (wit_host.h). The EVM's
+     * own 1024-deep fail-fast is deliberately NOT encoded: WIT_MAX_DEPTH is
+     * far below it so the branch would be dead, and
+     * `Evm.Frontier.Vm.Call.maxDepth` is not one of the emitted quantities —
+     * writing 1024 here would be a hand-written consensus number with nothing
+     * holding it to the spec. Raising the bound that far needs `maxDepth`
+     * emitted first. */
+    if (!H->frames || H->n_frames == 0 || !H->balances) return call_refuse(H, r, WIT_E_NO_FRAMES);
+    if (H->depth >= H->n_frames || H->depth + 1u > WIT_MAX_DEPTH)
+        return call_refuse(H, r, WIT_E_DEPTH);
+    if (self_index >= H->n_balances || to_index >= H->n_balances)
+        return call_refuse(H, r, WIT_E_NO_FRAMES);
+
+    /* ---- the value transfer, journaled -------------------------------- *
+     *
+     * The mark is taken HERE: after the warm-up (which survives a reverting
+     * child, as EELS keeps the accessed set) and before the transfer (which
+     * does not — `Call.resume` resumes from `parent`, whose state is the
+     * pre-transfer one). */
+    WitMark m;
+    mark(H, &m);
+
+    if (kind == WIT_K_CALL && !u256_is_zero(&p->value)) {
+        u256_t *sb = &H->balances[self_index];
+        u256_t *tb = &H->balances[to_index];
+        if ((st = journal_balance(H, &self, sb)) != WIT_OK) return call_refuse(H, r, st);
+        if ((st = journal_balance(H, &to,   tb)) != WIT_OK) return call_refuse(H, r, st);
+        u256_sub_into(sb, &p->value);               /* b <= a, just checked */
+        /* A self-call restores the same cell twice, which is right: the two
+         * entries hold the same old value and the net move was zero. */
+        if (u256_add_into(tb, &p->value)) {
+            /* Unreachable for a state that proves against a real chain — the
+             * ether supply is under 2^90 wei — so this is a bundle whose
+             * balances are not a world. Latch BEFORE the rollback, so the
+             * reason reported is this one and not whatever the rollback finds. */
+            latch(H, WIT_E_TOO_BIG);
+            frame_revert(H, &m);
+            return call_refuse(H, r, WIT_E_TOO_BIG);
+        }
+    }
+
+    /* ---- run the child ------------------------------------------------- */
+    WitFrame *f = &H->frames[H->depth];
+    st = frame_setup(H, f, parent, p, kind, &self, &to, to_index, forward + stipend);
+    if (st != WIT_OK) { latch(H, st); frame_revert(H, &m); return call_refuse(H, r, st); }
+
+    H->depth++;
+    if (H->depth > H->max_depth) H->max_depth = H->depth;
+    wit_host_bind_frame(H, &f->st);            /* H->state = the child */
+    eita_run(&f->st);
+    H->state = parent;                         /* the refusal path reads this */
+    H->depth--;
+    f->memory_dirty = f->st.memory_size;
+
+    /* A refusal inside the child is the transaction's outcome: the latch is
+     * shared by every frame, and a child that unwound through the refusal path
+     * looks exactly like one that reverted. */
+    if (H->refusal != WIT_OK) { frame_revert(H, &m); return call_refuse(H, r, H->refusal); }
+
+    /* ---- Call.resume --------------------------------------------------- */
+    int reverted = f->st.reverted != 0;
+    if (reverted) {
+        frame_revert(H, &m);
+        if (H->refusal != WIT_OK) return call_refuse(H, r, H->refusal);
+    }
+
+    uint64_t budget = forward + stipend;        /* both are gas-bounded; no wrap */
+    uint64_t left   = f->st.gas_left > budget ? budget : f->st.gas_left;
+
+    r->success    = reverted ? 0 : 1;
+    r->output     = f->st.output;               /* into the CHILD's memory, which no
+                                                 * frame at this depth can touch before
+                                                 * the caller has copied it out */
+    r->output_len = f->st.output_size;
+
+    /* The total charged to the caller: `charge + forward - sub.gasLeft`, which
+     * is Call.resume's `parent.gasLeft - charge - forward + sub.gasLeft` read
+     * as a charge. The stipend is in the child's budget but not in `forward`,
+     * so it is never charged; an exceptional halt leaves 0 and the whole
+     * `forward` is charged; a child that used less than the stipend hands part
+     * of it back, which is what EELS does too. */
+    r->gas_used = sat_sub(extra + forward, left);
+    return 0;
+}
+
+/* CREATE / CREATE2 — still refused, and deliberately.
+ *
+ * What is missing is not plumbing but five separate things that each have to
+ * be exactly right, and a CREATE that derives the WRONG address is far worse
+ * than one that refuses: the user would be shown an effect on an account that
+ * does not exist.
+ *
+ *   1. the address. CREATE is keccak(rlp([sender, nonce]))[12:], CREATE2 is
+ *      keccak(0xff ‖ sender ‖ salt ‖ keccak(initcode))[12:]. Both need an RLP
+ *      encoder for the first and neither is in the bundle — and the created
+ *      account's slots could not be in the bundle either, so a CREATE that
+ *      then SSTOREs refuses anyway unless the producer guesses the address.
+ *   2. the sender's nonce bump, journaled (there is no nonce entry type).
+ *   3. the initcode frame: gas is eita_spec_create_gas, the EIP-3860 cap is
+ *      eita_spec_create_initcode_oversize, both emitted and ready.
+ *   4. the code deposit: eita_spec_code_deposit_gas, plus EIP-3541's 0xEF
+ *      rejection and EIP-170's size cap — and nowhere to PUT the deposited
+ *      code, since EvmState.code points into the read-only bundle.
+ *   5. un-creation on revert: journal type 10 (which eita_sh_revert_storage
+ *      already stops at) wipes the account's slot table, and the entries below
+ *      it must then be replayed in order, by the host.
+ *
+ * (3) is done, (1), (2), (4) and (5) are not. */
 static int cb_create(void *ctx, struct CallParams *p, struct CallResult *r) {
     WitHost *H = (WitHost *)ctx;
-    (void)p; (void)r;
-    latch(H, WIT_E_UNSUPPORTED);
-    return -1;
+    (void)p;
+    H->n_creates++;
+    return call_refuse(H, r, WIT_E_NO_CREATE);
 }
+
+/* SELFDESTRUCT — still refused.
+ *
+ * Needs the beneficiary credit against the mutable balances (which now
+ * exists), journal type 3 whose replay is the host's, EIP-6780's
+ * created-this-tx gate (eita_ts_created_p, which is there), the wipe of the
+ * account's slot table, and the refund (eita_spec_selfdestruct_refund and
+ * eita_spec_selfdestruct_cold_gas, both emitted). The missing piece is the
+ * wipe and its revert: the account's whole storage has to come back, which is
+ * the un-create replay (5) above. */
 static uint64_t cb_selfdestruct(void *ctx, const u256_t *self, const u256_t *beneficiary) {
     WitHost *H = (WitHost *)ctx;
     (void)self; (void)beneficiary;
-    return refuse_gas(H, WIT_E_UNSUPPORTED);
+    return refuse_gas(H, WIT_E_NO_SELFDESTRUCT);
 }
 
 /* ---- setup ------------------------------------------------------------- */
@@ -345,22 +823,57 @@ WitStatus wit_host_init(WitHost *H, const WitBundle *w, TxState *ts, ws_world *w
     return WIT_OK;
 }
 
+WitStatus wit_host_frames(WitHost *H, WitFrame *frames, uint32_t n_frames,
+                          u256_t *balances, uint32_t n_balances) {
+    if (!frames || n_frames == 0 || !balances) return WIT_E_NO_FRAMES;
+    if (n_frames > WIT_MAX_DEPTH) return WIT_E_TOO_BIG;
+    if (n_balances < H->w->h->n_accounts) return WIT_E_TOO_BIG;
+
+    for (uint32_t i = 0; i < n_frames; i++) {
+        WitFrame *f = &frames[i];
+        if (!f->stack || !f->memory || !f->jumpdests) return WIT_E_NO_FRAMES;
+        /* zero once here so frame_setup only has to clear what the last
+         * tenant actually wrote */
+        memset(f->memory, 0, (size_t)f->memory_cap);
+        f->memory_dirty = 0;
+    }
+    H->frames   = frames;
+    H->n_frames = n_frames;
+
+    /* Seed the overlay from the proved balances. Every later read goes through
+     * `balance_of`, so the bundle's own field is never read again once this is
+     * installed — which is what keeps a mutated balance from being shadowed by
+     * the value it had at the anchor. */
+    for (uint32_t i = 0; i < H->w->h->n_accounts; i++)
+        balances[i] = H->w->accounts[i].balance;
+    H->balances   = balances;
+    H->n_balances = n_balances;
+    return WIT_OK;
+}
+
 void wit_host_bind_frame(WitHost *H, EvmState *state) {
     H->state = state;
     state->cb     = &H->cb;
     state->cb_ctx = H;                  /* == &H->ar; see wit_host.h */
 }
 
-WitStatus wit_host_set_code(WitHost *H, EvmState *state, const u256_t *addr) {
+WitStatus wit_host_set_code(WitHost *H, WitFrame *f, const u256_t *addr) {
     uint32_t index = 0;
     const WitAccount *acct = account_of(H, addr, &index);
     if (!acct) return H->refusal;
     const uint8_t *code; uint64_t len;
     WitStatus st = wit_find_code(H->w, index, &code, &len);
     if (st != WIT_OK) { latch(H, st); return st; }
+    if (!f->jumpdests || len > f->jumpdests_cap) { latch(H, WIT_E_TOO_BIG); return WIT_E_TOO_BIG; }
+
+    EvmState *state = &f->st;
     addr_norm(addr, &state->address);
     state->code = code;                 /* already padded: witness.h */
     state->code_size = len;
+    /* DERIVED, never witnessed: the map is a function of these bytes, and a
+     * producer-supplied one could make an invalid jump look valid. */
+    eita_jumpdest_map(code, len, f->jumpdests);
+    state->jumpdests = f->jumpdests;
     return WIT_OK;
 }
 

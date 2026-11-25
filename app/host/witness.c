@@ -50,6 +50,13 @@ const char *wit_status_str(WitStatus s) {
     case WIT_E_FORK:           return "this device does not implement that fork";
     case WIT_E_UNSUPPORTED:    return "the transaction uses a feature this device cannot evaluate yet";
     case WIT_E_NOT_IMPLEMENTED: return "this device cannot yet check that witness";
+    case WIT_E_DEPTH:          return "the transaction nests calls deeper than this device can evaluate";
+    case WIT_E_NO_FRAMES:      return "this device has no room to evaluate a sub-call";
+    case WIT_E_PRECOMPILE:     return "the transaction calls a precompiled contract this device does not implement";
+    case WIT_E_DELEGATION:     return "the transaction calls an account that delegates its code (EIP-7702)";
+    case WIT_E_NO_CREATE:      return "the transaction deploys a contract, which this device cannot evaluate yet";
+    case WIT_E_NO_SELFDESTRUCT: return "the transaction self-destructs a contract, which this device cannot evaluate yet";
+    case WIT_E_REVERT:         return "a reverting sub-call's state could not be restored";
     }
     return "unknown witness error";
 }
