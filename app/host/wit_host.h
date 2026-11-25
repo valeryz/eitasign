@@ -56,6 +56,7 @@
 #define EITA_WIT_HOST_H
 
 #include "witness.h"
+#include "generated/host.h"
 #include "tx_arena.h"
 #include "tx_state.h"
 #include "world_slots.h"
@@ -65,15 +66,29 @@
 extern "C" {
 #endif
 
-/* EIP-2929 account access, Berlin and later. Slot access gas is the storage
- * path's business (the emitted schedules), not this file's. */
-#define WIT_GAS_COLD_ACCOUNT 2600u
-#define WIT_GAS_WARM_ACCOUNT 100u
-#define WIT_GAS_BLOCKHASH    20u
+/* No gas constants here on purpose.
+ *
+ * Account access, the value surcharge and the new-account fee come from
+ * `eita_spec_call_extra_gas` (c/generated/host.h), which `Evm.CL.GasEmitCall`
+ * PROVES equal to `Evm.Berlin.Vm.Effect.callGasPlan.charge` for every fork
+ * from Berlin on. The stipend comes from `eita_spec_call_stipend_gas`, proved
+ * equal to the same plan's `stipend`. The 63/64 retention is
+ * `eita_spec_retain_63_64`.
+ *
+ * This file briefly had `2600` and `100` written into it. That is a second
+ * copy of a consensus number — the thing CONTRIBUTING rule 4 forbids and that
+ * `scripts/check-derived-gas.py` refuses on the Lisp side — and it would have
+ * put four gas numbers into the device's trusted surface. See
+ * ../../docs/trusted-surface.md.
+ *
+ * BLOCKHASH's flat 20 is charged by the handler, not here. */
 
-/* The lowest Fork.ord with EIP-2929. Checked by wit_host_init, which refuses
- * anything below it. */
-#define WIT_FORK_MIN_BERLIN 12u
+/* `Evm.Fork.berlin.ord`. Checked by wit_host_init, which refuses anything
+ * below it: the pre-EIP-2929 access schedules are a tail a signing device has
+ * no use for, and `GasEmitCall` only proves the formula from Berlin on.
+ * (This said 12 until 2026-11-25 — arrowGlacier — so it wrongly refused
+ * Berlin and London, the two earliest forks it actually supports.) */
+#define WIT_FORK_MIN_BERLIN 10u
 
 typedef struct WitHost {
     /* MUST be first: cb_ctx is this pointer, and the storage path reads it as

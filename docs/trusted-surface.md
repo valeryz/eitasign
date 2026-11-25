@@ -1,0 +1,211 @@
+# The trusted surface of the wallet
+
+What a signature from this device actually rests on. The engine's own surface is
+`eita-evm/docs/trusted-surface.md`; this page covers **the RISC-V backend and
+the wallet layer added here**, and it is written so that nobody has to infer
+which parts are proved from how confident the prose sounds.
+
+Four categories, the engine's own vocabulary:
+
+| | |
+|---|---|
+| **proved** | a machine-checked Lean theorem. The axioms it rests on are enumerated in `scripts/generated/axiom-audit.txt` and gated by `scripts/verify-axioms.sh` |
+| **derived** | emitted from the Lean spec by a printer, with drift checked, so there is no second copy to diverge |
+| **tested** | checked by executing it. Says nothing about inputs the tests do not reach |
+| **trusted** | neither. A bug here is not ruled out by anything |
+
+Last reviewed 2026-11-25.
+
+---
+
+## 1. Proved
+
+### The call gas — `Evm.CL.GasEmitCall`
+
+`spec-call-extra-gas` and `spec-call-stipend-gas` are **equal to
+`Evm.Berlin.Vm.Effect.callGasPlan`'s `charge` and `stipend`**, for every fork
+from Berlin on, over every combination of cold / value-bearing / new-account.
+
+Axiom closure: `propext`, `Quot.sound`. No `native_decide`, no `sorry`, no
+`bv_decide`. This is the smallest trust class in the tree.
+
+Worth stating why it exists: the interpreter's call gadget fills `CallParams`
+and charges whatever `CallResult.gas_used` says, so the HOST owns the 63/64
+rule, the 9000 value surcharge, the 25000 new-account fee and the 2300 stipend.
+Written by hand in C those four numbers would have been a new trusted item —
+a parallel copy of EELS `calculate_message_call_gas` with example vectors for
+evidence. Proving them against the spec instead is what kept the surface from
+growing when CALL was implemented.
+
+**Not covered, and so still trusted if ever reached:** the pre-Berlin eras that
+`callExtraGas` also encodes (EIP-150's flat 700, Frontier's 40) are not proved
+against their forks' `callGasPlan` — `wit_host.c` refuses any fork below
+Berlin, so nothing executes them. EIP-7702 `delegatedCost` is taken as 0.
+`callGasPlan.forward` is not proved equal to `retain63of64`.
+
+### The rv32 arithmetic core
+
+* `RV32.Carry.pair_add` / `pair_sub` — the two-half sequence IS 64-bit `BitVec`
+  add/sub, and the two 32-bit carries are mutually exclusive.
+* `RV32.Sem.addc32I_correct` — the five-instruction carry-in+carry-out sequence
+  computes `p + q + c` and leaves the true carry.
+
+Axiom closure: a per-theorem `_native.bv_decide`. Same class as the engine's
+existing `LimbC.eqB_spec`, which `eita-evm/docs/trusted-surface.md` calls
+proved.
+
+### Structural claims about the emitter
+
+All by `native_decide`, so they rest on `ofReduceBool` — a weaker claim than
+the arithmetic above, but a real one: each is a decidable proposition evaluated
+over the actual emitted streams, not a sample.
+
+* `Items.items_match_the_emitted_text` — where a form is structured, it prints
+  **exactly** the production text, over every instruction the handlers emit. It
+  is what makes a theorem about `items` a theorem about the shipping file.
+* `Lower.argHome_matches_sysv_arg_order` — the argument-register map is
+  `OpInstrs.argRegs` positionally. The bug this pins cost a board run.
+* `Lower.no_block_hazards` — no call block touches an argument register in a
+  way the staging rules do not cover.
+* `Lower.uncovered_handlers` — exactly which 7 of 150 handlers do not lower,
+  **by name**.
+* `Lower.no_carry_clobber_hazards_in_gadgets` — no flag-neutral form destroys a
+  carry another instruction still needs.
+* `Regs.los_and_his_are_disjoint`, `Regs.los_are_distinct` — at most one
+  destination of a split load can collide with its base, which is what makes
+  `loadWords`' one-slot deferral sufficient.
+* `Lower.every_gadget_instruction_lowers`, `x86_selection_never_writes_nos`,
+  and the register budget in `Regs`.
+
+---
+
+## 2. Derived
+
+`c/generated/host.{c,h}` — the gas formulas as freestanding C, printed from the
+same `GasEmit.Expr` terms as the Lisp host, drift-checked by
+`scripts/verify-host-emit.sh` and held to Lean's own `Expr.eval` by 745 vectors.
+See the engine's page for the printer's own trusted parts (the checked
+arithmetic prelude, and that `Nat` fits in 64 bits — which is not faith:
+overflow calls a `noreturn` trap, so the gap is a loud stop).
+
+`c/handlers-rv32.S` — emitted by `lake exe emitRV32 --interp`, drift-checked.
+Derived in the sense that there is no second copy; **not** proved to compute
+what the AsmCore program means. See §4.
+
+---
+
+## 3. Tested
+
+### The witness layer — `app/host/` (~1,100 lines of C)
+
+| file | what it does | evidence |
+|---|---|---|
+| `witness.c` | structural validation, binary-search lookups | 7 test groups: alignment, canonical order, duplicates, index ranges, truncation, the unverified-read refusal |
+| `wit_verify.c` | header hash, RLP field extraction, header chain, code hash | one-bit changes to a block hash and to a claimed state root are caught |
+| `wit_mpt.c` | the Merkle-Patricia walk | 8 structural test groups, **mutation-tested**: 11 of 12 single-line mutations of the checks fail at least one test; `make -C app/host mutants` |
+| `wit_host.c` | the 15 callbacks, the refusal latch | compiled for both targets; **not yet exercised by a run** |
+
+The mutation result is the load-bearing claim here, and its history is the
+reason to keep it: the first version of the MPT tests passed while killing only
+**4** of those 12. They caught every value mismatch and not one structural
+check — the profile of a verifier that works on honest input and accepts
+forgeries. "The tests pass" was not evidence.
+
+### The rv32 engine, executing
+
+`make -C c rv32_qemu` runs the self-test on `qemu-system-riscv32`, and it passes
+7/7 with `gas_used = 24`, matching the ARM64 reference. The same binary passes
+on a dabao board. That is **seven programs**, not a test suite: the engine's
+30k GeneralStateTests have never run against this backend.
+
+---
+
+## 4. Trusted — the honest list
+
+### In the backend
+
+1. **The rv32 lowering is not proved to be correct.** There are **zero
+   simulation theorems** for rv32. `Sem.lean` is a hand-written 186-line
+   machine model and nothing relates a lowered sequence to the meaning of the
+   AsmCore program it came from. ARM64 has `AsmSem`; x86-64 has `X86Sem` with
+   **54** `sim_*` theorems. What rv32 has instead is coverage (the `«unlowered»`
+   marker), the assembler's opinion, two independent alignment analyses, and
+   execution under QEMU and on silicon. That is testing.
+
+   This is also the gap that matters most: it is where four of this week's five
+   bugs lived.
+
+2. **The alignment claim is two agreeing analyses, not a proof.**
+   `Lower.stepAligned` is a decidable function whose SOUNDNESS — that a
+   register it calls aligned really holds a multiple of four at run time — is
+   not proved. `scripts/check-rv32-alignment.py` audits the emitted text
+   backward by base provenance, and the two agree. Agreement between two
+   analyses by the same author is evidence, not entailment. (It did find a real
+   register-allocation bug, so it is not worthless evidence.)
+
+3. **`callSaving` and the staging window.** That saving `ra` around a call and
+   moving `a0:a1` into `x0`'s pair is the right lowering of the IR's calling
+   convention is argued in comments and checked by execution, not proved.
+   `stagesCall`'s recognition rule likewise.
+
+4. **The hand-written `Sem.lean` model itself**, to the extent anything rests on
+   it. It lowered `lw` with no alignment side condition because its author did
+   not know the core trapped — the concrete reason
+   `docs/sail-traceability-plan.md` exists.
+
+### In the wallet
+
+5. **Everything in `app/host/`.** Format validation, the MPT verifier, the
+   callbacks, the refusal latch: C, tested, no proofs. In particular:
+   - that a `WitStatus` returned by a lookup is always *checked* by its caller
+     — the latch discipline is a convention, not a type;
+   - that `wit_host_outcome` is called before halted/reverted is read. The
+     void-returning hooks (`block_hash`, `log_n`) cannot trip out-of-gas, so a
+     caller that skips the outcome check would show a witness miss as a
+     revert. That is the worst failure mode in the design and nothing enforces
+     it;
+   - the latching discipline itself: that `access_gas` and the world hooks use
+     the proved formula is now true, but nothing *forces* a future callback to
+     do the same.
+
+6. **MPT conformance.** The test trie builder encodes forwards where the
+   verifier decodes backwards, and is anchored on the canonical empty-trie
+   root. But it shares an author with the verifier, so a shared
+   misunderstanding of Ethereum's encoding satisfies both. **This has never
+   been run against a real `eth_getProof` response.** That is the gate to clear
+   before signing anything.
+
+7. **The witness producer.** Not on the device, and not trusted *for values* —
+   every account and slot is proved against the anchor. It IS trusted for
+   **completeness**: a bundle missing something the transaction touches is a
+   refusal rather than a wrong answer, but a producer that omits the right
+   things can make the device unable to sign. Denial, not deception.
+
+8. **The anchor itself.** Nothing on the device establishes that the block hash
+   it shows is a block on the canonical chain. The user is shown a number and a
+   hash to check. A device fed an old or private block sees a consistent,
+   fully-proved state that is not the one they care about.
+
+### Underneath
+
+9. `keccak256` — `eita-evm/lean/c/keccak.c`, hand-written C. Everything above
+   reduces to it.
+10. Xous, its loader, boot1, and the `cc`-crate build of the engine's C.
+11. **The chip.** bao1x's VexRiscv has no RVFI port, so nothing connects the
+    ISA contract to the RTL. `~/shift/riscv-proof-traceability.md` §8 is the
+    plan that would.
+12. QEMU, for the self-test result — and note it does **not** reproduce
+    misaligned-access traps, which is precisely why item 2 is not optional.
+
+---
+
+## What would move the needle, in order
+
+1. **A real `eth_getProof` vector through `wit_mpt.c`** (item 6). Hours of
+   work; it is the only thing standing between "mutation-tested" and
+   "conformant", and no signature should be produced before it.
+2. **Make `wit_host_outcome` impossible to skip** (item 5) — have the runner
+   return a type that carries the refusal, instead of a flag the caller is
+   trusted to read.
+3. **The rv32 simulation theorems** (item 1), starting with the memory-access
+   forms, per `docs/sail-traceability-plan.md`.

@@ -44,6 +44,7 @@ rv32: | build
 	$(RV32_CC) $(RV32_FLAGS) $(INC) -I$(EVM)/rv32/include -c wit_mpt.c    -o build/wit_mpt-rv32.o
 	$(RV32_CC) $(RV32_FLAGS) $(INC) -I$(EVM)/rv32/include -c wit_host.c   -o build/wit_host-rv32.o
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -c wit_host.c -o build/wit_host-host.o
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -c $(EVM)/generated/host.c -o build/host-gas.o
 	@echo "host layer compiles for rv32imac and for the host OK"
 
 build:

@@ -72,11 +72,15 @@ static uint64_t refuse_gas(WitHost *H, WitStatus s) {
     return H->state ? H->state->gas_left : 0;
 }
 
-/* EIP-2929 account access: 1 from eita_ts_access_addr means newly warmed, so
- * it was cold. */
+/* The access gas for a world read (BALANCE, EXTCODE*), from the PROVED formula
+ * rather than from constants written here: `eita_spec_call_extra_gas` with no
+ * value and no new account is exactly the access term.
+ * `eita_ts_access_addr` returns 1 when the address was newly warmed, i.e. it
+ * was cold. */
 static uint64_t access_gas(WitHost *H, const u256_t *addr) {
-    return eita_ts_access_addr(H->ts, &H->ar, addr) == 1
-             ? WIT_GAS_COLD_ACCOUNT : WIT_GAS_WARM_ACCOUNT;
+    uint64_t cold = eita_ts_access_addr(H->ts, &H->ar, addr) == 1 ? 1u : 0u;
+    return eita_spec_call_extra_gas(cold, /*value_nonzero=*/0, /*new_acct=*/0,
+                                    H->w->h->fork);
 }
 
 /* The account for a frame-supplied address, or a latched refusal. */
