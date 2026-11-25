@@ -10,19 +10,21 @@
  *   5. every slot proves against its account's storage_root       (MPT)
  *   6. keccak256(code) == account.code_hash
  *
- * 1-3 and 6 are implemented here and are pure hashing plus RLP structure. 4
- * and 5 are the Merkle-Patricia walk and are NOT written yet; they return
- * WIT_E_NOT_IMPLEMENTED, which is deliberately a different status from
- * WIT_E_ACCOUNT_PROOF. `verified` is set only when every check passes, so
- * until the walk exists `wit_verify` always fails and every lookup refuses
- * with WIT_E_UNVERIFIED. The device cannot sign anything on a half-built
- * verifier, which is the only acceptable intermediate state.
+ * 1-3 and 6 are here and are pure hashing plus RLP structure. 4 and 5 are the
+ * Merkle-Patricia walk, in wit_mpt.c.
+ *
+ * `verified` is set only when every one of the six passes, and nothing else in
+ * the tree sets it, so a bundle that fails any check cannot be read at all.
  */
 #include "witness.h"
 
 #include <string.h>
 
 void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
+
+/* wit_mpt.c */
+WitStatus wit_mpt_account(const WitBundle *b, const u256_t *state_root, const WitAccount *a);
+WitStatus wit_mpt_slot(const WitBundle *b, const u256_t *storage_root, const WitSlot *s);
 
 /* ---- minimal RLP, enough for a block header ---------------------------- *
  * A header is a list of items; we need items 0 (parentHash), 3 (stateRoot),
@@ -197,7 +199,17 @@ WitStatus wit_verify(WitBundle *b) {
     /* 6. code is self-verifying against its account */
     if ((st = check_code(b))) return st;
 
-    /* 4-5. the Merkle-Patricia walk. NOT WRITTEN: see the file header. Until
-     * it is, this returns and `verified` stays 0, so every lookup refuses. */
-    return WIT_E_NOT_IMPLEMENTED;
+    /* 4. every account against the anchor's state root */
+    for (uint32_t i = 0; i < b->h->n_accounts; i++)
+        if ((st = wit_mpt_account(b, &b->headers[0].state_root, &b->accounts[i]))) return st;
+
+    /* 5. every slot against its own account's storage root */
+    for (uint32_t i = 0; i < b->h->n_slots; i++) {
+        const WitSlot *s = &b->slots[i];
+        const WitAccount *a = &b->accounts[s->account];
+        if ((st = wit_mpt_slot(b, &a->storage_root, s))) return st;
+    }
+
+    b->verified = 1;
+    return WIT_OK;
 }
