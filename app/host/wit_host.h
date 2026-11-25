@@ -65,6 +65,7 @@
 #define EITA_WIT_HOST_H
 
 #include "witness.h"
+#include "wit_create.h"
 #include "generated/host.h"
 #include "tx_arena.h"
 #include "tx_state.h"
@@ -187,6 +188,18 @@ typedef struct WitHost {
      * NULL means no transfer can happen, and a value-bearing call refuses. */
     u256_t          *balances;
     uint32_t         n_balances;
+
+    /* The deployment a refused CREATE/CREATE2 would have made. Valid when
+     * `n_creates > 0`. The address is DERIVED here (wit_create.c), so a
+     * refusal can name the contract — which is the whole of what the device
+     * can honestly say about a deployment it will not execute. Its
+     * `constructor_evaluated` is 0 and a renderer must read it. */
+    WitDeployment     deployment;
+    /* Nonces consumed by creations in this transaction, so a second CREATE
+     * from the same deployer would derive the next address. Zero today,
+     * because the first CREATE refuses — kept so the counter exists where the
+     * derivation reads it rather than being added later in the wrong place. */
+    uint64_t          nonce_bumps;
 
     /* counters, for the confirmation screen and for tests */
     uint64_t         n_sload, n_sstore, n_faults, n_logs;

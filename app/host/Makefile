@@ -17,8 +17,8 @@ RV32_CC    ?= riscv64-elf-gcc
 RV32_FLAGS ?= -march=rv32imac -mabi=ilp32 -O2 -ffreestanding -Wall -Wextra \
               -Wno-unused-function -DEITA_RV32 -DEITA_NO_LEAN_WRAPPER
 
-.PHONY: test conformance call rv32 all mutants clean
-all: test conformance call rv32
+.PHONY: test conformance call create rv32 all mutants clean
+all: test conformance call create rv32
 
 # Mutation testing, because "the tests pass" is not evidence that a proof
 # verifier rejects forgeries. The first version of the MPT tests passed while
@@ -47,6 +47,17 @@ build/test_mpt_conformance: test_mpt_conformance.c test_mpt_support.h \
                             test_mpt_vectors.h $(SRCS) $(LEANC)/keccak.c witness.h | build
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ test_mpt_conformance.c $(SRCS) $(LEANC)/keccak.c
 
+# The creation addresses, against EXTERNAL vectors only: EIP-1014's seven
+# published CREATE2 examples and five real mainnet deployments whose resulting
+# address the chain recorded in a receipt. A derived address wrong by one bit
+# names a different contract, so none of this is checked against our own idea
+# of the answer.
+create: build/test_wit_create
+	./build/test_wit_create
+
+build/test_wit_create: test_wit_create.c wit_create.c wit_create.h | build
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ test_wit_create.c wit_create.c $(LEANC)/keccak.c
+
 # The CALL family in wit_host.c, against a SCRIPTED engine: `eita_run` is
 # replaced by a C function that does to the child frame what a contract would
 # (SSTORE through the real callback, log, revert, run out of gas, nest), so the
@@ -61,9 +72,9 @@ ENGINE_SRCS := $(EVM)/storage_host.c $(EVM)/tx_state.c $(EVM)/world_slots.c \
                $(EVM)/generated/storage_effect.c $(EVM)/generated/host.c \
                $(EVM)/eita_compute.c
 
-build/test_wit_call: test_wit_call.c wit_host.c wit_host.h $(SRCS) \
+build/test_wit_call: test_wit_call.c wit_host.c wit_host.h wit_create.c $(SRCS) \
                      $(ENGINE_SRCS) $(LEANC)/keccak.c | build
-	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ test_wit_call.c wit_host.c $(SRCS) \
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -o $@ test_wit_call.c wit_host.c wit_create.c $(SRCS) \
 	      $(ENGINE_SRCS) $(LEANC)/keccak.c
 
 # wit_host.c is also COMPILED for both targets, so a header-only change that
@@ -73,6 +84,7 @@ rv32: | build
 	$(RV32_CC) $(RV32_FLAGS) $(INC) -I$(EVM)/rv32/include -c wit_verify.c -o build/wit_verify-rv32.o
 	$(RV32_CC) $(RV32_FLAGS) $(INC) -I$(EVM)/rv32/include -c wit_mpt.c    -o build/wit_mpt-rv32.o
 	$(RV32_CC) $(RV32_FLAGS) $(INC) -I$(EVM)/rv32/include -c wit_host.c   -o build/wit_host-rv32.o
+	$(RV32_CC) $(RV32_FLAGS) $(INC) -I$(EVM)/rv32/include -c wit_create.c -o build/wit_create-rv32.o
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -c wit_host.c -o build/wit_host-host.o
 	$(CC) $(CFLAGS) $(DEFS) $(INC) -c $(EVM)/generated/host.c -o build/host-gas.o
 	@echo "host layer compiles for rv32imac and for the host OK"

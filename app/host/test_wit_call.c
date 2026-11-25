@@ -31,10 +31,20 @@
  * Build: make -C app/host test-call
  */
 #include "wit_host.h"
+#include "wit_create.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* the low 160 bits, as wit_host.c's addr_norm does */
+static void addr_norm_t(const u256_t *in, u256_t *out) {
+    out->limb[0] = in->limb[0];
+    out->limb[1] = in->limb[1];
+    out->limb[2] = in->limb[2] & 0xFFFFFFFFu;
+    out->limb[3] = 0;
+}
+
 
 void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
 void eita_set_fork(uint64_t ord);
@@ -949,6 +959,45 @@ static void t_refusals(void) {
     EQ64(R.H.refusal, WIT_E_NO_CREATE, "CREATE still refuses");
     EQ64(r.gas_used, avail + 1u, "…unpayably");
     CHECK(r.output == NULL, "…with a clean result");
+
+    /* …but it now RECORDS what it would have created, which is what lets a
+     * deployment be described rather than only declined. The address must be
+     * the derivation's, computed from the frame's own address and the proved
+     * nonce — not anything the caller supplied. */
+    EQ64(R.H.n_creates, 1u, "the creation is counted");
+    EQ64((uint64_t)R.H.deployment.kind, 4u, "…as a CREATE");
+    CHECK(R.H.deployment.constructor_evaluated == 0,
+          "constructor_evaluated must stay 0: nothing ran the initcode");
+    {
+        u256_t self, want;
+        addr_norm_t(&R.H.state->address, &self);
+        wit_create_address(&self, R.H.deployment.nonce, &want);
+        CHECK(R.H.deployment.address.limb[0] == want.limb[0] &&
+              R.H.deployment.address.limb[1] == want.limb[1] &&
+              R.H.deployment.address.limb[2] == want.limb[2] &&
+              R.H.deployment.address.limb[3] == 0,
+              "the recorded address is keccak(rlp([frame address, nonce]))");
+        CHECK(R.H.deployment.address.limb[0] | R.H.deployment.address.limb[1] |
+              R.H.deployment.address.limb[2],
+              "…and is not zero, which a silently-skipped derivation would give");
+    }
+
+    /* CREATE2 records the salt-derived address instead, from the same frame */
+    memset(&p, 0, sizeof p);
+    p.kind = 5;
+    p.salt.limb[0] = 0xcafebabeULL;
+    memset(&r, 0, sizeof r);
+    R.H.refusal = WIT_OK;                    /* test-only: re-arm the latch */
+    R.H.cb.create(&R.H, &p, &r);
+    EQ64((uint64_t)R.H.deployment.kind, 5u, "CREATE2 recorded as CREATE2");
+    {
+        u256_t self, want;
+        addr_norm_t(&R.H.state->address, &self);
+        wit_create2_address(&self, &p.salt, NULL, 0, &want);
+        CHECK(R.H.deployment.address.limb[0] == want.limb[0] &&
+              R.H.deployment.address.limb[1] == want.limb[1],
+              "the recorded CREATE2 address is salt-derived");
+    }
     rig_free(&R);
 
     g_group = "refuse/selfdestruct";

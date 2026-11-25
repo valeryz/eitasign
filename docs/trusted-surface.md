@@ -104,6 +104,7 @@ what the AsmCore program means. See §4.
 | `wit_verify.c` | header hash, RLP field extraction, header chain, code hash | one-bit changes to a block hash and to a claimed state root are caught |
 | `wit_mpt.c` | the Merkle-Patricia walk | 8 structural test groups, **mutation-tested**: 11 of 12 single-line mutations of the checks fail at least one test; `make -C app/host mutants` |
 | `wit_host.c` | the 15 callbacks, the refusal latch | compiled for both targets; the state-access callbacks are **not yet exercised by a run** |
+| `wit_create.c` | CREATE/CREATE2 address derivation, and describing a deployment | **external vectors only** (`make -C app/host create`): EIP-1014's seven published CREATE2 examples, and five real mainnet deployments whose address the chain recorded in a receipt — nonces 0, 218 (the first needing RLP's `0x81`) and 1378 (the first needing two bytes). Mutation-tested: 5 of 6 killed, the sixth redundant by construction and noted at its site |
 | `wit_host.c` | the CALL family: gas plan, per-kind context, value transfer, revert | 20 test groups against a **scripted** `eita_run` (`make -C app/host call`): the gas plan term by term against the emitted formulas, all four kinds' address/caller/callvalue, static inheritance, the depth refusal, a reverting sub-frame's storage/log/balance/gas rollback, the caller's own OOG, the balance fail-fast, and every refusal path. The *frame management* is production code; the *bytecode* is not — no real program has run through a sub-call on either target |
 
 The mutation result is the load-bearing claim here, and its history is the
@@ -168,6 +169,15 @@ on a dabao board. That is **seven programs**, not a test suite: the engine's
    - the latching discipline itself: that `access_gas` and the world hooks use
      the proved formula is now true, but nothing *forces* a future callback to
      do the same;
+   - **what a described deployment leaves out.** `wit_create.c` derives the
+     address and hashes the initcode, both on-device and both externally
+     tested — but the constructor is NOT run, so its storage writes, logs,
+     sub-calls and the code it actually deposits are unknown.
+     `WitDeployment.constructor_evaluated` is a field rather than a comment so
+     a renderer must read it, but nothing *forces* a renderer to say so, and
+     presenting a deployment as a fully-understood transaction would be the
+     lie this layer exists to prevent. This is strictly more than a blind
+     signature and strictly less than clear signing;
    - the **mutable balance overlay** (`WitHost.balances`). Balances are the one
      piece of world state the host writes, because a CALL with value has to
      move ether and the bundle is read-only. It is seeded from the proved

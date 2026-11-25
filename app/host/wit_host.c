@@ -27,6 +27,7 @@
  * rather than fighting it.
  */
 #include "wit_host.h"
+#include "wit_create.h"
 
 #include <string.h>
 
@@ -730,11 +731,10 @@ static int cb_call(void *ctx, struct CallParams *p, struct CallResult *r) {
  * than one that refuses: the user would be shown an effect on an account that
  * does not exist.
  *
- *   1. the address. CREATE is keccak(rlp([sender, nonce]))[12:], CREATE2 is
- *      keccak(0xff ‖ sender ‖ salt ‖ keccak(initcode))[12:]. Both need an RLP
- *      encoder for the first and neither is in the bundle — and the created
- *      account's slots could not be in the bundle either, so a CREATE that
- *      then SSTOREs refuses anyway unless the producer guesses the address.
+ *   1. the address — DONE, in wit_create.c, tested against EIP-1014's own
+ *      examples and five real mainnet deployments. So a refusal here can name
+ *      the contract it would have created, which is what lets a deployment be
+ *      DESCRIBED even though it cannot be executed (wit_create.h).
  *   2. the sender's nonce bump, journaled (there is no nonce entry type).
  *   3. the initcode frame: gas is eita_spec_create_gas, the EIP-3860 cap is
  *      eita_spec_create_initcode_oversize, both emitted and ready.
@@ -745,11 +745,32 @@ static int cb_call(void *ctx, struct CallParams *p, struct CallResult *r) {
  *      already stops at) wipes the account's slot table, and the entries below
  *      it must then be replayed in order, by the host.
  *
- * (3) is done, (1), (2), (4) and (5) are not. */
+ * (1) and (3) are done, (2), (4) and (5) are not. */
 static int cb_create(void *ctx, struct CallParams *p, struct CallResult *r) {
     WitHost *H = (WitHost *)ctx;
-    (void)p;
     H->n_creates++;
+
+    /* Still a refusal — nothing below runs the initcode. But derive the
+     * address first and record the deployment, so the refusal can say WHICH
+     * contract the transaction would have created instead of only that it
+     * creates one. Everything needed is to hand: the deployer is the frame's
+     * own address, the salt is in CallParams, the initcode is the frame's
+     * memory, and for CREATE the nonce is the proved account's.
+     *
+     * `H->deployment` is valid exactly when `n_creates > 0`, and its
+     * `constructor_evaluated` is 0 — a renderer must not present this as an
+     * understood transaction. */
+    u256_t deployer;
+    addr_norm(H->state ? &H->state->address : &p->addr, &deployer);
+    uint64_t nonce = 0;
+    if (p->kind == WIT_CREATE) {
+        uint32_t index = 0;
+        const WitAccount *a = account_of(H, &deployer, &index);
+        /* An unknown deployer is its own refusal; keep the earlier latch. */
+        if (a) nonce = a->nonce + H->nonce_bumps;
+    }
+    wit_describe_deployment(&H->deployment, p->kind, &deployer, nonce,
+                            &p->salt, &p->value, p->input, p->input_len);
     return call_refuse(H, r, WIT_E_NO_CREATE);
 }
 
