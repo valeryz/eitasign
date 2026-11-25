@@ -353,6 +353,7 @@ typedef enum {
     SCRIPT_OOG,         /* exceptional halt: all gas gone, no output */
     SCRIPT_NEST,        /* issue a sub-call of its own, then halt */
     SCRIPT_SSTORE_OK,   /* SSTORE then halt cleanly (the committing case) */
+    SCRIPT_UNCREATE,    /* SSTORE, plant an un-create entry, then REVERT */
 } ScriptKind;
 
 static ScriptKind g_script[8];
@@ -361,6 +362,19 @@ static uint64_t   g_sstore_key, g_sstore_val;
 static uint64_t   g_nest_addr, g_nest_gas;
 static int        g_nest_kind;
 static struct CallResult g_nest_result[8];
+
+/* The journal type the Lisp host writes for an un-created account; see
+ * WIT_J_UNCREATE in wit_host.c. A script plants one to stand in for a reverted
+ * CREATE, which is the one case where the native revert pass stops EARLY by
+ * design and the host owes a second, ordered replay it does not have. */
+#define SCRIPT_J_UNCREATE 10u
+
+static void script_plant_uncreate(TxArena *ar) {
+    if (ar->journal_count >= ar->journal_cap) return;
+    JournalEntry *j = &ar->journal_data[ar->journal_count++];
+    memset(j, 0, sizeof *j);
+    j->entry_type = SCRIPT_J_UNCREATE;
+}
 
 /* A journaled storage write, with the production primitives: the real SLOAD
  * callback binds `eita_sh_g` to (address, key), faults the proved value in and
@@ -429,6 +443,16 @@ void eita_run(EvmState *st) {
         st->gas_left = st->gas_left > burn ? st->gas_left - burn : 0;
         st->output = st->memory;
         st->output_size = 4;
+        st->reverted = 1;
+        break;
+    case SCRIPT_UNCREATE:
+        /* As SCRIPT_REVERT, plus an un-create entry ABOVE the SSTORE — which
+         * is where a reverted CREATE would put it. The native revert pass
+         * stops at it, so the SSTORE below is left for a replay the host does
+         * not have, and frame_revert must refuse rather than under-restore. */
+        script_sstore(st, g_sstore_key, g_sstore_val);
+        script_plant_uncreate((TxArena *)st->cb_ctx);
+        st->gas_left = st->gas_left > burn ? st->gas_left - burn : 0;
         st->reverted = 1;
         break;
     case SCRIPT_OOG:
@@ -785,6 +809,35 @@ static void t_revert(void) {
     rig_free(&R);
 }
 
+/* 8b. A reverting frame whose slice contains an UN-CREATE entry must REFUSE.
+ *
+ * The native revert pass stops at a type-10 entry by design: dropping an
+ * account's whole storage table means the entries below it have to be replayed
+ * afterwards, in order, by the host — and that two-phase replay does not
+ * exist, because CREATE refuses. So the SSTORE below the entry is NOT rolled
+ * back, and a host that shrugged would display state it failed to restore.
+ *
+ * This is the one of frame_revert's three guards that can be triggered today;
+ * the other two are post-conditions on a revert pass that (since upstream
+ * eita-evm#32) always succeeds, and are documented at their site as
+ * untriggerable rather than claimed as tested. */
+static void t_revert_uncreate_refuses(void) {
+    g_group = "revert/uncreate";
+    static Rig R; static Bundle B;
+    fresh(&R, &B, 1000000);
+    g_script[0] = SCRIPT_UNCREATE;
+    g_burn[0] = 20000;
+    g_sstore_key = 0x11; g_sstore_val = 0x5a;   /* a slot the bundle carries */
+
+    struct CallResult r;
+    do_call(&R, 0 /* CALL */, A_B, 0, 50000, &r);
+
+    EQ64(R.H.refusal, WIT_E_REVERT,
+         "an un-create entry in the reverted slice must refuse");
+    EQ64(wit_host_outcome(&R.H), WIT_E_REVERT, "…and the outcome says so");
+    rig_free(&R);
+}
+
 /* 9. A committing sub-frame KEEPS its storage write. */
 static void t_commit(void) {
     g_group = "revert/commit";
@@ -1110,6 +1163,7 @@ int main(void) {
     t_static_inherit();
     t_jumpdests();
     t_revert();
+    t_revert_uncreate_refuses();
     t_commit();
     t_child_oog();
     t_caller_oog();

@@ -436,20 +436,59 @@ static void mark(const WitHost *H, WitMark *m) {
  * `eita_ts_revert` then does the native types and rewinds `journal_count`
  * last — the order tx_state.h's "Journaling and revert" requires. Type 3
  * (selfdestruct) cannot appear: cb_selfdestruct refuses. */
-static void frame_revert(WitHost *H, const WitMark *m) {
-    eita_sh_revert_storage(&H->ar, m->journal);
+/* The journal type the Lisp host writes for an un-created account. It has no
+ * constant in tx_state.h's registry (which stops at 8) because only the Lisp
+ * replay produces it; storage_host.h documents it as "type 10". */
+#define WIT_J_UNCREATE 10u
 
-    /* A type-0 entry eita_sh_revert_storage could not key is left as it was
-     * instead of being retyped to EITA_J_SSTORE_DONE: its `lookup` reads only
-     * the direct-mapped (addr -> id) cache in `eita_sh_g`, so an eviction
-     * makes it `continue` past a slot that then silently keeps the reverted
-     * frame's value. Refuse rather than show state we failed to roll back. */
+static void frame_revert(WitHost *H, const WitMark *m) {
+    /* Count what the native pass ought to restore, so its own report can be
+     * checked rather than believed. */
+    uint64_t expect = 0, uncreate = 0;
+    for (uint64_t n = H->ar.journal_count; n > m->journal; n--) {
+        uint8_t ty = H->ar.journal_data[n - 1].entry_type;
+        if (ty == WIT_J_UNCREATE) { uncreate++; break; }   /* the pass stops here too */
+        if (ty == EITA_J_SSTORE) expect++;
+    }
+
+    const uint64_t restored = eita_sh_revert_storage(&H->ar, m->journal);
+
+    /* An un-create entry in the slice means the native pass stopped early BY
+     * DESIGN: dropping an account's whole table requires the entries below it
+     * to be replayed afterwards, in order, by the host — and that two-phase
+     * replay is not written, because CREATE refuses. If CREATE ever lands
+     * without it, this must be a refusal and not a quiet under-restore. */
+    if (uncreate) latch(H, WIT_E_REVERT);
+
+    /* Two independent checks that the slice really was rolled back.
+     *
+     * The POSTCONDITION — no type-0 entry survived un-retyped — is the
+     * stronger one, because it inspects the journal rather than trusting the
+     * pass's accounting. The returned COUNT is the second, and they are
+     * checked separately so that a disagreement between them is also caught.
+     *
+     * Upstream eita-evm#32 (merged 2026-11-25) is what makes these pass: the
+     * native pass used to key each entry from a 64-entry direct-mapped cache
+     * and skip silently on an eviction, leaving the reverted frame's value in
+     * the slot table. They stay as defence in depth — the failure they catch
+     * is state we failed to roll back, which must never reach a display.
+     *
+     * HOW WELL TESTED, precisely. `revert/uncreate` proves the REFUSAL: with
+     * both the un-create guard and the post-condition scan removed, that test
+     * fails. Neither alone is killed by a mutation, because for an un-create
+     * slice they are redundant — which is the point of defence in depth, but
+     * means neither is individually pinned. The COUNT check is not triggerable
+     * at all while the upstream pass is correct: it exists for a regression
+     * there, and is listed as untestable rather than claimed as tested. Same
+     * judgement as the 32-byte reference length in wit_mpt.c and the 160-bit
+     * mask in wit_create.c. */
     for (uint64_t n = H->ar.journal_count; n > m->journal; n--) {
         if (H->ar.journal_data[n - 1].entry_type == EITA_J_SSTORE) {
             latch(H, WIT_E_REVERT);
             break;
         }
     }
+    if (!uncreate && restored != expect) latch(H, WIT_E_REVERT);
 
     for (uint64_t n = H->ar.journal_count; n > m->journal; n--) {
         JournalEntry *j = &H->ar.journal_data[n - 1];
