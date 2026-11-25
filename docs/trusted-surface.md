@@ -168,12 +168,20 @@ on a dabao board. That is **seven programs**, not a test suite: the engine's
      the proved formula is now true, but nothing *forces* a future callback to
      do the same.
 
-6. **MPT conformance.** The test trie builder encodes forwards where the
-   verifier decodes backwards, and is anchored on the canonical empty-trie
-   root. But it shares an author with the verifier, so a shared
-   misunderstanding of Ethereum's encoding satisfies both. **This has never
-   been run against a real `eth_getProof` response.** That is the gate to clear
-   before signing anything.
+6. **MPT conformance — much narrower than it was.** `test_mpt_conformance.c`
+   reproduces **25 published trie roots** from `ethereum/tests` (secure-trie
+   variants included), and byte-compares its encoder against
+   `test_mpt_support.h`'s on 90 leaves and 37 branches so the roots pin the
+   encoder the other tests build with. And it walks **one real `eth_getProof`
+   response** — mainnet block 26494183 — end to end: header hash, state root
+   parsed from those bytes, WETH's account, three storage slots (one zero,
+   proved by absence), one non-existent account, and the code hash, with seven
+   single-byte negative controls.
+
+   What remains trusted: **one block and one contract is a witness, not a
+   survey.** No proof depth beyond 9 nodes, no extension node from real data,
+   no account with a large storage trie, and nothing from a non-mainnet chain.
+   The `tested` category still applies — this is execution, not entailment.
 
 7. **The witness producer.** Not on the device, and not trusted *for values* —
    every account and slot is proved against the anchor. It IS trusted for
@@ -201,11 +209,10 @@ on a dabao board. That is **seven programs**, not a test suite: the engine's
 
 ## What would move the needle, in order
 
-1. **A real `eth_getProof` vector through `wit_mpt.c`** (item 6). Hours of
-   work; it is the only thing standing between "mutation-tested" and
-   "conformant", and no signature should be produced before it.
-2. **Make `wit_host_outcome` impossible to skip** (item 5) — have the runner
+1. **Make `wit_host_outcome` impossible to skip** (item 5) — have the runner
    return a type that carries the refusal, instead of a flag the caller is
    trusted to read.
-3. **The rv32 simulation theorems** (item 1), starting with the memory-access
+2. **The rv32 simulation theorems** (item 1), starting with the memory-access
    forms, per `docs/sail-traceability-plan.md`.
+3. **More real proof vectors** (item 6) — a deeper trie, an extension node from
+   real data, a second chain. Cheap now that the harness exists.

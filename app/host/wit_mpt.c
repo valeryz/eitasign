@@ -53,10 +53,29 @@
  * forgeries. "The tests pass" was not evidence; "the tests fail when the check
  * is removed" is.
  *
- * What is still NOT claimed: conformance. The builder and the verifier share
- * an author, so a misunderstanding of Ethereum's encoding would satisfy both.
- * This has not been run against a real `eth_getProof` response, and that is
- * the gate to clear before the device signs anything.
+ * ## Conformance — the gate that used to be open here
+ *
+ * Both of those were statements about tests written by the same author as the
+ * verifier, so a shared misunderstanding of Ethereum's encoding would have
+ * satisfied both. `test_mpt_conformance.c` closes that, two ways:
+ *
+ * * **25 published trie roots** from `ethereum/tests` (`TrieTests/*.json`,
+ *   including the secure-trie variants whose keys are keccak hashes, as ours
+ *   are) are reproduced by the test's forward encoder — and that encoder is
+ *   compared byte for byte against `test_mpt_support.h`'s wherever both can
+ *   encode a node (90 leaves, 37 branches), so the roots pin the encoder the
+ *   other tests actually build with, not a copy of it.
+ * * **one real `eth_getProof` response**, mainnet block 26494183, walked end
+ *   to end: `keccak256(header RLP)` equals the block hash three independent
+ *   RPC endpoints report, the state root is parsed out of those bytes, WETH's
+ *   account proves against it, three storage slots prove against its storage
+ *   root (one of them zero, proved by ABSENCE), a second account proves
+ *   NON-EXISTENT, and `keccak256(code) == codeHash`. Seven single-byte
+ *   negative controls on that bundle each require a named refusal.
+ *
+ * One block and one contract is a conformance witness, not a survey. What it
+ * does establish is that this file reads the encoding the network actually
+ * uses, which is what no amount of self-built tries could.
  */
 #include "witness.h"
 

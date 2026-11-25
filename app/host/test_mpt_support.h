@@ -17,15 +17,40 @@ void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
 
 /* ---- RLP, forwards ---------------------------------------------------- */
 
+/* The long-form length prefix: `base + k` followed by the length in k
+ * big-endian bytes, k minimal. Writing one byte unconditionally is wrong the
+ * moment a payload passes 255, and that is not an exotic size — a branch node
+ * with eight hash children has a 273-byte payload. The truncated version here
+ * emitted `f8 11` for that (claiming 17 bytes), which
+ * `trietest_secureTrie.json/"jeff"` caught via test_mpt_conformance.c: our
+ * root disagreed with the published one. It could never cause a false pass
+ * (wit_mpt.c's `node_payload` rejects a list whose length disagrees with its
+ * own size) but it did make a whole class of trie unbuildable by the tests. */
+static uint32_t t_rlp_long_len(uint8_t *out, uint8_t base, uint32_t n) {
+    uint8_t len[4];
+    uint32_t k = 0;
+    for (int i = 3; i >= 0; i--) {
+        uint8_t c = (uint8_t)(n >> (8 * i));
+        if (k || c) len[k++] = c;
+    }
+    out[0] = (uint8_t)(base + k);
+    for (uint32_t i = 0; i < k; i++) out[1 + i] = len[i];
+    return 1 + k;
+}
+
 static uint32_t t_rlp_bytes(uint8_t *out, const uint8_t *p, uint32_t n) {
     if (n == 1 && p[0] <= 0x7f) { out[0] = p[0]; return 1; }
     if (n <= 55) { out[0] = (uint8_t)(0x80 + n); if (n) memcpy(out + 1, p, n); return 1 + n; }
-    out[0] = (uint8_t)0xb8; out[1] = (uint8_t)n; memcpy(out + 2, p, n); return 2 + n;
+    uint32_t h = t_rlp_long_len(out, 0xb7, n);
+    memcpy(out + h, p, n);
+    return h + n;
 }
 
 static uint32_t t_rlp_wrap_list(uint8_t *out, const uint8_t *body, uint32_t n) {
     if (n <= 55) { out[0] = (uint8_t)(0xc0 + n); memcpy(out + 1, body, n); return 1 + n; }
-    out[0] = (uint8_t)0xf8; out[1] = (uint8_t)n; memcpy(out + 2, body, n); return 2 + n;
+    uint32_t h = t_rlp_long_len(out, 0xf7, n);
+    memcpy(out + h, body, n);
+    return h + n;
 }
 
 /* ---- nodes ------------------------------------------------------------ */
