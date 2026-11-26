@@ -18,9 +18,9 @@ extern "C" {
 }
 
 /// The checks, in bit order (c/rv32/selftest.c).
-const CHECKS: [&str; 9] = [
+const CHECKS: [&str; 10] = [
     "ADD", "ADD-carry", "SUB-borrow", "MUL", "DIV", "MUL-wide", "gas(ADD)==24",
-    "JUMPI-loop", "JUMP",
+    "JUMPI-loop", "JUMP", "sstore-gas",
 ];
 
 /* ---- the engine's runtime hooks ---------------------------------------- *

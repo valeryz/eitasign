@@ -54,6 +54,9 @@ fn main() {
         .file(c.join("storage_host.c"))
         .file(c.join("generated/storage_effect.c"))
         .file(c.join("generated/host.c"))
+        // the five SSTORE gas schedules as C (Evm.CL.SstoreGasC), linked for
+        // rv32 IN PLACE OF the emitted assembly a 32-bit target cannot enter
+        .file(c.join("generated/sstore_gas.c"))
         // hashes (self-contained)
         .file(lean_c.join("keccak.c"))
         .file(lean_c.join("sha256.c"))
