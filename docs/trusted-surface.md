@@ -133,18 +133,32 @@ forgeries. "The tests pass" was not evidence.
 ### The rv32 engine, executing
 
 `make -C c rv32_qemu` runs the self-test on `qemu-system-riscv32`, and it passes
-**15/15** with `gas_used = 24`, matching the ARM64 reference line for line. The
-same source passes on a dabao board. That is **fifteen programs** over about
-twenty opcodes, not a test suite: the engine's 30k GeneralStateTests have never
-run against this backend.
+**15/15 checks over 33 programs** with `gas_used = 24`, matching the ARM64
+reference line for line. That is 33 programs over about twenty opcodes, not a
+test suite: the engine's 30k GeneralStateTests have never run against this
+backend.
 
-Of those fifteen, checks 10-14 (`SLT-signed`, `SGT-signed`, `EXP`,
-`gas(EXP)==81`, `CLZ`) exist because coverage closing to 150/150 added three
-hand-written lowerings, and a coverage proof says only that the emitter
-produced *something*. Each probes both sides of its sequence's branch — the
-signed compare at equal and differing signs, CLZ at all four limbs and at zero
-— because a lowering that ignored the sign test entirely would still answer
-`1 <ₛ 2` correctly.
+**On silicon, the board has run the first seven checks only** — the
+arithmetic, the helper-call path and `gas(ADD)`, which is the build that was
+flashed when the five bring-up bugs were fixed. Everything added since (the
+two jump checks, the SSTORE schedule, and the signed-compare, EXP and CLZ
+checks) is QEMU-verified and nothing more. An earlier draft of this section
+said "the same source passes on a dabao board", which rounded seven up to
+fifteen; the distinction is worth keeping exactly, because QEMU *emulates*
+misaligned loads and stores while this core traps them — so a QEMU pass is
+silent on the one failure class that cost the first board run.
+
+Checks 10-14 (`SLT-signed`, `SGT-signed`, `EXP`, `gas(EXP)==81`, `CLZ`) exist
+because coverage closing to 150/150 added three hand-written lowerings, and a
+coverage proof says only that the emitter produced *something*. The signed
+compare takes 12 of the 33 programs, because it is the sequence here with the
+least behind it and the cases that can break it are specific: `INT256_MIN`
+against 0 and against `INT256_MAX` both ways, `MIN` against `MIN` (equal *and*
+both negative), `-1` against `MIN` (both negative, not equal, where the
+unsigned answer must come through untouched), and 2^64 against 2^64-1 both
+ways — a borrow across the limb 0/1 seam with two *positive* operands, so a
+lowering that took the sign branch there would be caught. CLZ is probed at all
+four limbs, at the limb 0/1 seam (2^63 and 2^64 → 192 and 191) and at zero.
 
 ---
 
@@ -198,7 +212,8 @@ signed compare at equal and differing signs, CLZ at all four limbs and at zero
    All three are `native_decide`-covered and differentially tested against the
    ARM64 engine on the host and under QEMU. None is proved. They are newer and
    more intricate than anything in item 1, and `sltSigned256` is the sequence
-   in this backend most likely to be wrong in a way fifteen programs miss.
+   in this backend most likely to be wrong in a way the self-test misses, even
+   with the 12 programs now aimed at it.
 
 5. **The hand-written `Sem.lean` model itself**, to the extent anything rests on
    it. It lowered `lw` with no alignment side condition because its author did
