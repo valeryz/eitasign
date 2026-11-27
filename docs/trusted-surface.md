@@ -67,8 +67,23 @@ over the actual emitted streams, not a sample.
   `OpInstrs.argRegs` positionally. The bug this pins cost a board run.
 * `Lower.no_block_hazards` — no call block touches an argument register in a
   way the staging rules do not cover.
-* `Lower.uncovered_handlers` — exactly which 7 of 150 handlers do not lower,
-  **by name**.
+* `Lower.every_handler_lowers` — `handlersCovered = handlerTotal`: **all 150**
+  handlers lower, with `Lower.no_uncovered_handlers` keeping the by-name set
+  empty. Stated as an equality against the total, not as a lower bound, so a
+  handler added upstream cannot arrive unlowered and still pass.
+* `Run.reachable_tables_refuse_nothing` — **no opcode in any reachable
+  dispatch table points at `_eita_unimplemented`**: Istanbul through Osaka
+  plus the default table. This is a different question from coverage, and the
+  stronger one — a fork-specific handler variant that is not in
+  `coveredHandlers` at all never appears in `uncovered`, so coverage alone
+  could read 150/150 with slots still refusing. Closing `uncovered` took the
+  refusing-slot count from 66 to 15.
+* `Run.pre_istanbul_refusals` — and the 15 that remain, by fork and opcode:
+  EXP's pre-EIP-160 exponent schedule, SSTORE before EIP-2200, and
+  SELFDESTRUCT in the three oldest forks. Reachable only through a fork
+  `wit_host.c` refuses outright (it requires Berlin), so they are unreachable
+  by policy rather than absent — pinned here so loosening that policy shows
+  up as a failing theorem.
 * `Lower.no_carry_clobber_hazards_in_gadgets` — no flag-neutral form destroys a
   carry another instruction still needs.
 * `Regs.los_and_his_are_disjoint`, `Regs.los_are_distinct` — at most one
@@ -118,9 +133,18 @@ forgeries. "The tests pass" was not evidence.
 ### The rv32 engine, executing
 
 `make -C c rv32_qemu` runs the self-test on `qemu-system-riscv32`, and it passes
-7/7 with `gas_used = 24`, matching the ARM64 reference. The same binary passes
-on a dabao board. That is **seven programs**, not a test suite: the engine's
-30k GeneralStateTests have never run against this backend.
+**15/15** with `gas_used = 24`, matching the ARM64 reference line for line. The
+same source passes on a dabao board. That is **fifteen programs** over about
+twenty opcodes, not a test suite: the engine's 30k GeneralStateTests have never
+run against this backend.
+
+Of those fifteen, checks 10-14 (`SLT-signed`, `SGT-signed`, `EXP`,
+`gas(EXP)==81`, `CLZ`) exist because coverage closing to 150/150 added three
+hand-written lowerings, and a coverage proof says only that the emitter
+produced *something*. Each probes both sides of its sequence's branch — the
+signed compare at equal and differing signs, CLZ at all four limbs and at zero
+— because a lowering that ignored the sign test entirely would still answer
+`1 <ₛ 2` correctly.
 
 ---
 
@@ -152,7 +176,31 @@ on a dabao board. That is **seven programs**, not a test suite: the engine's
    convention is argued in comments and checked by execution, not proved.
    `stagesCall`'s recognition rule likewise.
 
-4. **The hand-written `Sem.lean` model itself**, to the extent anything rests on
+4. **The three sequences that closed the uncovered set are the least
+   evidenced code in the backend.** Closing `Lower.uncovered` to `[]` on
+   2026-11-27 meant hand-writing what rv32imac has no instruction for:
+
+   * `clz64` — a five-step branchless ladder plus an all-zero correction,
+     standing in for AArch64 `clz` with no Zbb to fall back on. ARM64 gets
+     this from one instruction whose meaning `AsmCore.clzNat` states; here it
+     is 20-odd instructions and a claim.
+   * `sltSigned256` — the 256-bit signed compare, which exists because `cset
+     lt` reads N ≠ V and rv32 has one flag register, not two. It rests on an
+     ARGUMENT — that the borrow chain already computes the unsigned answer and
+     signed differs only when the operands' signs do — that is written in a
+     comment and checked by five programs, not proved. It also spills two
+     registers and branches, so it is the only fused sequence here that is not
+     straight-line.
+   * the aliased `mulReg` — `d` aliasing `a` or `b`, which EXP's
+     square-and-multiply accumulator does; computes into a borrowed pair and
+     moves.
+
+   All three are `native_decide`-covered and differentially tested against the
+   ARM64 engine on the host and under QEMU. None is proved. They are newer and
+   more intricate than anything in item 1, and `sltSigned256` is the sequence
+   in this backend most likely to be wrong in a way fifteen programs miss.
+
+5. **The hand-written `Sem.lean` model itself**, to the extent anything rests on
    it. It lowered `lw` with no alignment side condition because its author did
    not know the core trapped — the concrete reason
    `docs/sail-traceability-plan.md` exists.

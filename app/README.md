@@ -50,8 +50,21 @@ eita:   MUL           ok
 eita:   DIV           ok
 eita:   MUL-wide      ok
 eita:   gas(ADD)==24  ok
+eita:   JUMPI-loop    ok
+eita:   JUMP          ok
+eita:   sstore-gas    ok
+eita:   SLT-signed    ok
+eita:   SGT-signed    ok
+eita:   EXP           ok
+eita:   gas(EXP)==81  ok
+eita:   CLZ           ok
 eita: SELFTEST PASS (ADD program gas_used = 24)
 ```
+
+The list is not written out here or in this app: `eita_selftest_check(i)` in
+the engine owns the names and returns NULL past the last one, so adding a
+check cannot leave the firmware printing a short list — which is what happened
+when the mask grew from ten entries to fifteen.
 
 A failing check names the piece of the lowering that disagrees with the
 reference: the carry chain, the borrow chain, the helper-call argument staging,

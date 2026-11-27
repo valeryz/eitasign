@@ -15,13 +15,24 @@ use std::alloc::{alloc, dealloc, Layout};
 extern "C" {
     /// Returns 0, or a bitmask of the checks that failed.
     fn eita_selftest(gas_add_out: *mut u64) -> u32;
+    /// The name of check `i`, or NULL past the last one.
+    fn eita_selftest_check(i: u32) -> *const c_char;
 }
 
-/// The checks, in bit order (c/rv32/selftest.c).
-const CHECKS: [&str; 10] = [
-    "ADD", "ADD-carry", "SUB-borrow", "MUL", "DIV", "MUL-wide", "gas(ADD)==24",
-    "JUMPI-loop", "JUMP", "sstore-gas",
-];
+/// The checks, in bit order, read from the engine rather than restated here.
+///
+/// This was a `const CHECKS: [&str; 10]`, which is one copy of a list the
+/// engine and the QEMU runtime also held. When the mask grew to fifteen, two
+/// of the three copies still printed ten lines — so a regression in a newly
+/// lowered handler would have shown up only as a mask the eye had to decode.
+fn checks() -> impl Iterator<Item = String> {
+    (0u32..).map_while(|i| {
+        let p = unsafe { eita_selftest_check(i) };
+        // NULL is the end of the list, which is why this does not go through
+        // `cstr`'s "(null)" — that would loop forever.
+        (!p.is_null()).then(|| unsafe { cstr(p) })
+    })
+}
 
 /* ---- the engine's runtime hooks ---------------------------------------- *
  * The engine's C owns no heap: it calls these. A header carries the size so
@@ -116,7 +127,7 @@ fn main() {
     let mut gas: u64 = 0;
     let mask = unsafe { eita_selftest(&mut gas) };
 
-    for (i, name) in CHECKS.iter().enumerate() {
+    for (i, name) in checks().enumerate() {
         let ok = mask & (1u32 << i) == 0;
         log::info!("eita:   {:<13} {}", name, if ok { "ok" } else { "FAIL" });
     }
