@@ -193,7 +193,7 @@ fn report_account() {
         }
     };
 
-    match wallet::address(&seed, &wallet::ETH_PATH) {
+    match wallet::address(seed.as_slice(), &wallet::ETH_PATH) {
         Ok(addr) => log::info!(
             "eita: account m/44'/60'/0'/0/0 = {}",
             wallet::format_address(&addr)

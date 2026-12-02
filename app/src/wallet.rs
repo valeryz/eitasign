@@ -148,47 +148,109 @@ pub fn format_address(addr: &[u8; 20]) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeedError {
-    /// The keystore could not seal, so there is no device-bound seed. The
-    /// right response is to refuse to have a wallet, not to invent one.
-    NotProvisioned,
+    /// The name server would not give us the keystore. On a board whose
+    /// keystore has not been provisioned this is the expected answer.
+    NoKeystore,
+    /// The keystore refused to wrap. Without a device-bound secret there is
+    /// no wallet — inventing one is the failure this returns instead of.
+    WrapFailed,
+    /// The wrapped blob was not a length BIP-32 accepts (16..=64).
+    BadLength,
 }
+
+/// A seed that clears itself.
+///
+/// The private keys never reach Rust — `wallet_sign` derives, uses and wipes
+/// them inside C — but the SEED does, because the keystore hands it over as a
+/// `Vec`. Anything that can regenerate every key is worth the same care, so
+/// this zeroes on drop through a volatile write the optimiser may not elide.
+pub struct Seed {
+    bytes: [u8; 64],
+    len: usize,
+}
+
+impl Seed {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        let p = self.bytes.as_mut_ptr();
+        for i in 0..self.bytes.len() {
+            unsafe { core::ptr::write_volatile(p.add(i), 0) };
+        }
+    }
+}
+
+/// The domain constant the device-bound seed is derived from.
+///
+/// Its CONTENT is not a secret and does not need to be: the secret is the
+/// keystore's wrapping key, which never leaves the hardware. This string only
+/// has to be stable and unique to this use, so that a future feature wrapping
+/// something else cannot land on the same seed.
+const SEED_DOMAIN: &[u8] = b"eita-wallet-root-v1";
 
 /// The device-bound seed.
 ///
-/// The real source is the keystore: wrapping a fixed domain constant with
-/// hardware-held key material is deterministic, so the same board yields the
-/// same seed, the address survives a reboot, and nothing is stored or
-/// extractable. That is not wired up yet — the `keystore` crate is a path-only
-/// dependency inside xous-core with its own pinned `xous-api-names`, and this
-/// app pins its versions exactly because a one-patch skew here is a boot hang
-/// rather than a build error.
+/// AES key wrapping is deterministic: the same wrapping key over the same
+/// plaintext yields the same blob every time. So wrapping a fixed constant
+/// gives a value that is stable across reboots, unique to this board, and
+/// never stored anywhere — the device recomputes it at each boot and nothing
+/// on the flash reveals it.
 ///
-/// Until it is, this returns `NotProvisioned` and the firmware says so. It
-/// does NOT fall back to anything: a wallet that signs with a key it cannot
-/// justify is worse than a wallet that refuses to exist, and a placeholder
-/// that works is a placeholder that ships.
+/// That is why this is NOT a fresh random value per boot, which the literal
+/// reading of "a secret generated at boot" would give: the address would
+/// change on every reset, so no account could ever hold a balance, and there
+/// would be nothing to simulate a transfer against.
 ///
-/// `--features dev-seed` supplies a FIXED, PUBLIC, WORTHLESS seed so the
-/// signing path can be exercised on hardware before the keystore lands. Any
-/// address it produces is known to everyone who reads this file.
-pub fn device_seed() -> Result<[u8; 32], SeedError> {
-    #[cfg(feature = "dev-seed")]
-    {
-        // Deliberately the ascending pattern the host tests use, so the board
-        // and `make -C wallet test` derive the same address and can be
-        // compared by eye.
-        let mut seed = [0u8; 32];
-        for (i, b) in seed.iter_mut().enumerate() {
-            *b = (i + 1) as u8;
-        }
-        log::warn!(
-            "eita: DEV SEED — fixed, public, worthless. This key is in the \
-             source tree; anything it signs is unprotected."
-        );
-        Ok(seed)
+/// **What this does not yet give on the board in hand.** Its keystore is in
+/// developer mode — the boot log reports `Chaff result is all-0` and
+/// `KEYSTORE.ERASED` — so the wrapping key is not the secret a provisioned
+/// part would hold. The mechanism is right; the hardening is not there, and
+/// `docs/trusted-surface.md` says so.
+#[cfg(not(feature = "dev-seed"))]
+pub fn device_seed() -> Result<Seed, SeedError> {
+    let xns = xous_names::XousNames::new().map_err(|_| SeedError::NoKeystore)?;
+    let ks = keystore::Keystore::new_key(&xns, "eita-wallet-root-v1");
+    let wrapped = ks.wrap_key(SEED_DOMAIN).map_err(|_| SeedError::WrapFailed)?;
+
+    if wrapped.len() < 16 || wrapped.len() > 64 {
+        return Err(SeedError::BadLength);
     }
-    #[cfg(not(feature = "dev-seed"))]
-    {
-        Err(SeedError::NotProvisioned)
+    let mut seed = Seed { bytes: [0u8; 64], len: wrapped.len() };
+    seed.bytes[..wrapped.len()].copy_from_slice(&wrapped);
+
+    // The keystore handed this over in a heap Vec; clear it before it is
+    // freed, or the seed stays in the allocator's free list.
+    let mut wrapped = wrapped;
+    let p = wrapped.as_mut_ptr();
+    for i in 0..wrapped.len() {
+        unsafe { core::ptr::write_volatile(p.add(i), 0) };
     }
+
+    Ok(seed)
 }
+
+/// A FIXED, PUBLIC, WORTHLESS seed, so the signing path can be exercised
+/// before a provisioned keystore exists. The key is in this file; anything it
+/// signs is unprotected. Deliberately the ascending pattern the host tests
+/// use, so the board and `make -C wallet test` derive the same address and
+/// can be compared by eye.
+#[cfg(feature = "dev-seed")]
+pub fn device_seed() -> Result<Seed, SeedError> {
+    let mut seed = Seed { bytes: [0u8; 64], len: 32 };
+    for (i, b) in seed.bytes[..32].iter_mut().enumerate() {
+        *b = (i + 1) as u8;
+    }
+    log::warn!(
+        "eita: DEV SEED - fixed, public, worthless. This key is in the source \
+         tree; anything it signs is unprotected."
+    );
+    Ok(seed)
+}
+
+/// Whether this build signs with the development key. Drives the on-screen
+/// warning, so the screen cannot disagree with the build.
+pub const DEV_KEY: bool = cfg!(feature = "dev-seed");

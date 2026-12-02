@@ -25,6 +25,24 @@ xous-ipc = "=0.10.10"
 # seed and says so, rather than signing with something it cannot justify.
 dev-seed = []
 
+# The keystore client, for the device-bound seed. Not on crates.io: it is a
+# crate inside xous-core, so it comes by git revision — pinned to the SAME
+# revision the board's loader and kernel are built from (v0.10.0 =
+# 5397e1b4, which is what the boot log reports). The colleague's e-paper app
+# pins a different, newer revision for its own board; copying that number
+# here would be an ABI skew against our kernel, which shows up as a hang
+# rather than a build error.
+[target.'cfg(target_os = "xous")'.dependencies]
+keystore = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5397e1b488c081566cef2c0e597e05426f67c1c3", default-features = false }
+# keystore's client needs keystore-api's `gen2` surface (the bao1x keystore,
+# as opposed to Precursor's root-keys). Only the heavy `board-*` features of
+# the keystore SERVICE switch it on, and those drag in bao1x-hal-service and
+# modals — a GUI stack this app has no use for. Enabling it here directly
+# gets the client without the server's dependencies.
+keystore-api = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5397e1b488c081566cef2c0e597e05426f67c1c3", features = ["gen2"] }
+# The keystore client connects through the name server.
+xous-names = { package = "xous-api-names", version = "0.9.71" }
+
 [build-dependencies]
 cc = "1"
 
@@ -33,3 +51,12 @@ cc = "1"
 # section layout the detached-app image format depends on.
 [profile.release]
 panic = "abort"
+
+# xous-core patches several crates to xous-aware forks in its own workspace,
+# and a `[patch]` does NOT carry through a git dependency — so the ones the
+# keystore client needs are repeated here, at the same revision. Without the
+# getrandom patch the build fails with "target is not supported", because
+# upstream getrandom has no xous backend.
+[patch.crates-io.getrandom]
+git = "https://github.com/betrusted-io/xous-core.git"
+rev = "5397e1b488c081566cef2c0e597e05426f67c1c3"
