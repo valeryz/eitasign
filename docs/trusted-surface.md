@@ -206,19 +206,25 @@ libsecp256k1 (an audited library, but trusted here), a hand-written SHA-512,
 and hand-written BIP-32, all held to published vectors. Vectors show agreement
 on the cases chosen; they do not bound behaviour on the cases nobody chose.
 
-**And two properties the mechanism does not yet have:**
+**The root secret now comes from the keystore** (2026-12-02). The default
+build wraps a fixed domain constant with hardware-held key material; AES key
+wrapping is deterministic, so the board recomputes the same seed every boot
+and nothing is stored on the flash. A board reported
+`account m/44'/60'/0'/0/0 = 0x401df6a92be71fd51e3246774bf6d113cc808921`,
+with no dev-seed warning in its log and an address distinct from the
+dev-seed one — so `wrap_key` really is the source.
 
-1. **The root secret is not device-bound yet.** The intended seed comes from
-   the keystore wrapping a fixed domain constant with hardware-held key
-   material — deterministic, so the address survives a reboot with nothing
-   stored and nothing extractable. That is not wired up: the board above ran
-   `--features dev-seed`, a **fixed, public seed in the source tree**, and
-   said so in its log. The default build has no seed and refuses to have an
-   account rather than inventing one.
-2. **Even once wired, this board cannot hold the claim.** Its keystore is in
-   developer mode (`Chaff result is all-0`, `KEYSTORE.ERASED` in the boot
-   log), so the wrapping key is not the secret a provisioned part would have.
-   "Cannot be extracted from the device" is the design, not yet the state.
+**It does not yet follow that the key cannot be extracted.** The same boot log
+says `Chaff result is all-0` and `KEYSTORE.ZEROCHAFF`: this keystore is in
+developer mode, so the wrapping key is not the secret a provisioned part
+holds. The mechanism is right and the state is not, and until that changes
+**this address must not hold value**.
+
+The open question is narrow and cheap to answer: flash the same image to a
+SECOND board. A different address means the seed is genuinely device-unique;
+the same address means developer mode's wrapping key is a constant and the
+device-bound property is absent, not merely weakened. Until that test is run,
+"device-bound" here describes the design and not a measured property.
 
 There is also no mnemonic, by choice: nothing to type and nothing to leak, at
 the cost that the key cannot be restored if the board dies. The confirmation
