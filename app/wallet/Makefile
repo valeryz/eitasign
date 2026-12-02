@@ -33,10 +33,10 @@ SECP_RV32_DEFS := -DENABLE_MODULE_RECOVERY=1 -DUSE_FORCE_WIDEMUL_INT64=1 \
 
 BUILD := build
 
-.PHONY: test sha512 bip32 sign wallet rv32 all clean
+.PHONY: test sha512 bip32 sign wallet selftest rv32 all clean
 all: test
 
-test: sha512 bip32 sign wallet
+test: sha512 bip32 sign wallet selftest
 
 ## SHA-512 and HMAC: FIPS 180-4 and RFC 4231 vectors, then every message
 ## length 0..256 against Python's hashlib (an independent implementation),
@@ -82,6 +82,17 @@ $(BUILD)/test_wallet: wallet.c sign.c bip32.c sha512.c test_wallet.c wallet.h | 
 	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ wallet.c sign.c bip32.c sha512.c \
 	  test_wallet.c $(LEANC)/keccak.c $(SECP_A)
 
+## The board's own vector set, run on the host. Catches a typo in
+## wallet_selftest.c's hand-entered tables here rather than on hardware, where
+## it would look like a 32-bit arithmetic bug.
+selftest: $(BUILD)/test_wallet_selftest
+	$(BUILD)/test_wallet_selftest
+
+$(BUILD)/test_wallet_selftest: wallet_selftest.c wallet.c sign.c bip32.c sha512.c \
+                               test_wallet_selftest.c | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ wallet_selftest.c wallet.c sign.c \
+	  bip32.c sha512.c test_wallet_selftest.c $(LEANC)/keccak.c $(SECP_A)
+
 ## ...and the same sources for the board, which is a different ABI (ILP32) and
 ## a different libsecp256k1 configuration. Compile-only: correctness is the
 ## host's job, this answers "does it build, and how big is it".
@@ -93,6 +104,8 @@ rv32: | $(BUILD)
 	  -c sign.c -o $(BUILD)/sign.rv32.o
 	$(RV32_CC) $(RV32_FLAGS) -I. -I$(EVM)/rv32/include -I$(SECP)/include \
 	  -c wallet.c -o $(BUILD)/wallet.rv32.o
+	$(RV32_CC) $(RV32_FLAGS) -I. -I$(EVM)/rv32/include -I$(SECP)/include \
+	  -c wallet_selftest.c -o $(BUILD)/wallet_selftest.rv32.o
 	printf 'int printf(const char *, ...);\n' > $(BUILD)/secp_printf.h
 	$(RV32_CC) $(RV32_FLAGS) -include $(BUILD)/secp_printf.h \
 	  -I$(SECP) -I$(SECP)/src -I$(SECP)/include -I$(EVM)/rv32/include \
@@ -105,7 +118,8 @@ rv32: | $(BUILD)
 	  $(SECP_RV32_DEFS) -c $(SECP)/src/precomputed_ecmult_gen.c -o $(BUILD)/pre_gen.rv32.o
 	echo "rv32 signing core, text+data+bss per object:"
 	$(RV32_SIZE) -t $(BUILD)/sha512.rv32.o $(BUILD)/bip32.rv32.o \
-	  $(BUILD)/sign.rv32.o $(BUILD)/wallet.rv32.o $(BUILD)/secp256k1.rv32.o \
+	  $(BUILD)/sign.rv32.o $(BUILD)/wallet.rv32.o \
+	  $(BUILD)/wallet_selftest.rv32.o $(BUILD)/secp256k1.rv32.o \
 	  $(BUILD)/pre_ecmult.rv32.o $(BUILD)/pre_gen.rv32.o
 
 $(BUILD):

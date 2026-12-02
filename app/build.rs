@@ -66,4 +66,64 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", c.join("handlers-rv32.S").display());
     println!("cargo:rerun-if-changed={}", c.join("rv32/selftest.c").display());
+
+    build_wallet(&engine, &c, &lean_c);
+}
+
+/// The signing core (`../wallet`) plus libsecp256k1, as a SECOND library.
+///
+/// Separate from the engine's build because libsecp256k1 needs its own
+/// configuration, and one of those knobs matters a great deal:
+/// `ECMULT_WINDOW_SIZE`. At the library's DEFAULT of 15 the
+/// `precomputed_ecmult` table is 1,048,576 bytes — a quarter of this part's
+/// 4 MiB RRAM. That table serves variable-base multiplication, i.e.
+/// verification; signing is k*G and touches only `ecmult_gen`. At window 4 the
+/// table is 512 bytes and signing loses nothing.
+///
+/// `ECMULT_GEN_PREC_BITS` is deliberately absent: it has no references in
+/// libsecp256k1 v0.8.0, so passing it would look like tuning while doing
+/// nothing.
+fn build_wallet(engine: &PathBuf, c: &PathBuf, lean_c: &PathBuf) {
+    let wallet = PathBuf::from("wallet");
+    let secp = engine.join("vendor/secp256k1");
+
+    // libsecp256k1's util.h calls printf in a debug helper that is compiled
+    // even when unused, and the engine's freestanding stdio.h shim does not
+    // declare it. One declaration, force-included, rather than editing either.
+    let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    let decl = out.join("secp_printf.h");
+    std::fs::write(&decl, "int printf(const char *, ...);\n").expect("write secp_printf.h");
+
+    let mut b = cc::Build::new();
+    b.target("riscv32imac-unknown-none-elf")
+        .flag("-march=rv32imac")
+        .flag("-mabi=ilp32")
+        .flag("-ffreestanding")
+        .opt_level(2)
+        .define("EITA_RV32", None)
+        .define("EITA_NO_LEAN_WRAPPER", None)
+        .define("ENABLE_MODULE_RECOVERY", "1")
+        .define("USE_FORCE_WIDEMUL_INT64", "1")
+        .define("ECMULT_WINDOW_SIZE", "4")
+        .flag(&format!("-include{}", decl.display()))
+        .include(&wallet)
+        .include(c)
+        .include(c.join("rv32/include"))
+        .include(lean_c)
+        .include(&secp)
+        .include(secp.join("src"))
+        .include(secp.join("include"))
+        .file(wallet.join("sha512.c"))
+        .file(wallet.join("bip32.c"))
+        .file(wallet.join("sign.c"))
+        .file(wallet.join("wallet.c"))
+        .file(wallet.join("wallet_selftest.c"))
+        .file(secp.join("src/secp256k1.c"))
+        .file(secp.join("src/precomputed_ecmult.c"))
+        .file(secp.join("src/precomputed_ecmult_gen.c"));
+    b.compile("eitawallet");
+
+    for f in ["sha512.c", "bip32.c", "sign.c", "wallet.c", "wallet_selftest.c", "wallet.h"] {
+        println!("cargo:rerun-if-changed={}", wallet.join(f).display());
+    }
 }

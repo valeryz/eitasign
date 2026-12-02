@@ -9,12 +9,17 @@
 //! The app supplies the six symbols the engine leaves undefined: the five
 //! runtime hooks (c/rv32/README.md) and the gas-overflow trap.
 
+mod wallet;
+
 use core::ffi::c_char;
 use std::alloc::{alloc, dealloc, Layout};
 
 extern "C" {
     /// Returns 0, or a bitmask of the checks that failed.
     fn eita_selftest(gas_add_out: *mut u64) -> u32;
+    /// The signing core's own vectors, on the target. Same bitmask shape.
+    fn wallet_selftest() -> u32;
+    fn wallet_selftest_check(i: u32) -> *const c_char;
     /// The name of check `i`, or NULL past the last one.
     fn eita_selftest_check(i: u32) -> *const c_char;
 }
@@ -137,9 +142,63 @@ fn main() {
         log::error!("eita: SELFTEST FAIL mask=0x{:02x} (gas_used = {})", mask, gas);
     }
 
+    run_wallet_selftest();
+    report_account();
+
     // leave the result visible rather than exiting into the launcher
     loop {
         xous::yield_slice();
+    }
+}
+
+/// The signing core's published vectors, on this silicon.
+///
+/// Worth running on the board specifically because libsecp256k1 uses an
+/// entirely different arithmetic backend here — `field_10x26` and
+/// `scalar_8x32` — than the 64-bit host's `field_5x52` / `scalar_4x64`. The
+/// host suite cannot exercise that code at all, so these checks passing on a
+/// workstation says nothing about whether they pass here.
+fn run_wallet_selftest() {
+    log::info!("eita: signing-core self-test");
+    let mask = unsafe { wallet_selftest() };
+    for i in 0.. {
+        let p = unsafe { wallet_selftest_check(i) };
+        if p.is_null() {
+            break;
+        }
+        let name = unsafe { cstr(p) };
+        let ok = mask & (1u32 << i) == 0;
+        log::info!("eita:   {:<20} {}", name, if ok { "ok" } else { "FAIL" });
+    }
+    if mask == 0 {
+        log::info!("eita: SIGNING SELFTEST PASS");
+    } else {
+        log::error!("eita: SIGNING SELFTEST FAIL mask=0x{:04x}", mask);
+    }
+}
+
+/// Derive and log this device's account, if it has a seed to derive from.
+fn report_account() {
+    let seed = match wallet::device_seed() {
+        Ok(s) => s,
+        Err(e) => {
+            // Not an error to shout about: no seed is the correct state until
+            // the keystore is wired up. It is only an error to sign anyway.
+            log::info!(
+                "eita: no device seed ({:?}) — no account. Build with \
+                 --features dev-seed to exercise signing with a public key.",
+                e
+            );
+            return;
+        }
+    };
+
+    match wallet::address(&seed, &wallet::ETH_PATH) {
+        Ok(addr) => log::info!(
+            "eita: account m/44'/60'/0'/0/0 = {}",
+            wallet::format_address(&addr)
+        ),
+        Err(e) => log::error!("eita: address derivation failed: {:?}", e),
     }
 }
 
