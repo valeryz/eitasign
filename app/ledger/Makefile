@@ -13,6 +13,9 @@ RV32_CC    ?= riscv64-elf-gcc
 RV32_SIZE  ?= riscv64-elf-size
 RV32_FLAGS ?= -march=rv32imac -mabi=ilp32 -O2 -ffreestanding -Wall -Wextra \
               -DEITA_RV32
+# -ffreestanding still needs a string.h for memcpy/memset; the engine supplies
+# the freestanding shims this target builds against.
+EVM        ?= ../../eita-evm/c
 
 BUILD := build
 
@@ -32,7 +35,7 @@ $(BUILD)/test_apdu: apdu.c test_apdu.c apdu.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -o $@ apdu.c test_apdu.c
 
 rv32: | $(BUILD)
-	$(RV32_CC) $(RV32_FLAGS) -I. -c apdu.c -o $(BUILD)/apdu.rv32.o
+	$(RV32_CC) $(RV32_FLAGS) -I. -I$(EVM)/rv32/include -c apdu.c -o $(BUILD)/apdu.rv32.o
 	$(RV32_SIZE) $(BUILD)/apdu.rv32.o
 
 $(BUILD):
