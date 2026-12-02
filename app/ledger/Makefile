@@ -16,13 +16,14 @@ RV32_FLAGS ?= -march=rv32imac -mabi=ilp32 -O2 -ffreestanding -Wall -Wextra \
 # -ffreestanding still needs a string.h for memcpy/memset; the engine supplies
 # the freestanding shims this target builds against.
 EVM        ?= ../../eita-evm/c
+LEANC      ?= ../../eita-evm/lean/c
 
 BUILD := build
 
-.PHONY: test apdu rv32 all clean
+.PHONY: test apdu ethapp rv32 all clean
 all: test
 
-test: apdu
+test: apdu ethapp
 
 ## The HID framing, both directions. The load-bearing check is a round trip
 ## over every APDU length 0..400, because the boundaries (57 fits one report,
@@ -34,9 +35,21 @@ apdu: $(BUILD)/test_apdu
 $(BUILD)/test_apdu: apdu.c test_apdu.c apdu.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -o $@ apdu.c test_apdu.c
 
+## The command layer, with stub hooks. The checks that matter are negative:
+## a refused confirmation must return 0x6985 and NEVER reach the signer, a
+## chunked transaction must reassemble into exactly the bytes the host sent,
+## and an Lc that disagrees with the real length must not be trusted.
+ethapp: $(BUILD)/test_ethapp
+	$(BUILD)/test_ethapp
+
+$(BUILD)/test_ethapp: ethapp.c test_ethapp.c ethapp.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -DEITA_NO_LEAN_WRAPPER -I$(LEANC) -o $@ \
+	  ethapp.c test_ethapp.c $(LEANC)/keccak.c
+
 rv32: | $(BUILD)
 	$(RV32_CC) $(RV32_FLAGS) -I. -I$(EVM)/rv32/include -c apdu.c -o $(BUILD)/apdu.rv32.o
-	$(RV32_SIZE) $(BUILD)/apdu.rv32.o
+	$(RV32_CC) $(RV32_FLAGS) -I. -I$(EVM)/rv32/include -c ethapp.c -o $(BUILD)/ethapp.rv32.o
+	$(RV32_SIZE) -t $(BUILD)/apdu.rv32.o $(BUILD)/ethapp.rv32.o
 
 $(BUILD):
 	mkdir -p $(BUILD)

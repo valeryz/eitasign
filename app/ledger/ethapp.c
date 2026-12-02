@@ -1,0 +1,253 @@
+/* ethapp.c — the Ledger Ethereum app's commands, as a device. */
+#include "ethapp.h"
+#include <string.h>
+
+void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
+
+void ethapp_session_init(EthSession *s) {
+    memset(s, 0, sizeof *s);
+}
+
+/* ---- small helpers ----------------------------------------------------- */
+
+static void put_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v;
+}
+
+/* Write a body plus status word. Returns 0, or -1 if it would not fit. */
+static int reply(uint8_t *out, size_t out_cap, size_t *out_len,
+                 const uint8_t *body, size_t body_len, uint16_t sw) {
+    if (out_cap < body_len + 2) return -1;
+    if (body_len) memcpy(out, body, body_len);
+    put_be16(out + body_len, sw);
+    *out_len = body_len + 2;
+    return 0;
+}
+
+static int status_only(uint8_t *out, size_t out_cap, size_t *out_len, uint16_t sw) {
+    return reply(out, out_cap, out_len, NULL, 0, sw);
+}
+
+/* The derivation path: one count byte then that many 4-byte big-endian
+   indices, hardened indices carrying the high bit. Same encoding every
+   command in the set uses. */
+static int parse_path(const uint8_t *p, size_t len, uint32_t *path, uint8_t *n,
+                      size_t *consumed) {
+    if (len < 1) return -1;
+    uint8_t count = p[0];
+    if (count == 0 || count > ETHAPP_MAX_PATH) return -1;
+    if (len < (size_t)1 + 4u * count) return -1;
+    for (uint8_t i = 0; i < count; i++) {
+        const uint8_t *q = p + 1 + 4 * i;
+        path[i] = ((uint32_t)q[0] << 24) | ((uint32_t)q[1] << 16)
+                | ((uint32_t)q[2] << 8)  |  (uint32_t)q[3];
+    }
+    *n = count;
+    *consumed = 1 + 4u * count;
+    return 0;
+}
+
+/* Lowercase hex ASCII, no 0x — the form the client expects and then prefixes
+   itself. Not EIP-55 checksummed: the client does not ask for it, and a
+   checksum this device computed would be checking its own arithmetic. */
+static void hex_ascii(char *out, const uint8_t *p, size_t n) {
+    static const char d[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i]     = d[p[i] >> 4];
+        out[2 * i + 1] = d[p[i] & 0x0f];
+    }
+}
+
+/* ---- RLP: has the whole transaction arrived? --------------------------- */
+
+int ethapp_tx_complete(const uint8_t *buf, size_t len) {
+    if (len == 0) return 0;
+
+    size_t off = 0;
+    /* EIP-2718: a leading byte below 0x80 is a transaction type, and the RLP
+       list follows it. 0xc0 and up is a legacy RLP list. Between them (0x80
+       to 0xbf) is an RLP string, which no transaction starts with. */
+    if (buf[0] <= 0x7f) {
+        off = 1;
+        if (len < 2) return 0;
+    }
+
+    uint8_t b = buf[off];
+    if (b < 0xc0) return -1;            /* not a list: malformed */
+
+    size_t total;
+    if (b <= 0xf7) {
+        total = off + 1 + (size_t)(b - 0xc0);
+    } else {
+        size_t nlen = (size_t)(b - 0xf7);
+        if (nlen > 4) return -1;        /* a length over 2^32: not a real tx */
+        if (len < off + 1 + nlen) return 0;
+        size_t payload = 0;
+        for (size_t i = 0; i < nlen; i++) payload = (payload << 8) | buf[off + 1 + i];
+        /* A canonical long form never encodes a length under 56. */
+        if (payload < 56) return -1;
+        total = off + 1 + nlen + payload;
+    }
+    if (len < total) return 0;
+    /* More bytes than the encoding declares means the host sent something we
+       do not understand; refusing beats signing the prefix we do. */
+    return (len == total) ? 1 : -1;
+}
+
+uint64_t eth_v_for_tx(uint8_t recid, uint64_t chain_id, uint8_t type) {
+    /* Legacy: EIP-155. Typed (EIP-2718): the bare parity — the chain id is
+       already inside the signed payload, so replay protection does not ride
+       on v. MARKED AS AN ASSUMPTION in ethapp.h: it comes from hw-app-eth's
+       `getV`, which I could not read. One function, one rule, one place to
+       correct it. */
+    return (type == 0) ? ((uint64_t)recid + chain_id * 2 + 35) : (uint64_t)recid;
+}
+
+/* ---- the commands ------------------------------------------------------ */
+
+static int cmd_get_config(uint8_t *out, size_t out_cap, size_t *out_len) {
+    /* flags, then major.minor.patch as three decimal bytes.
+       Flag bit 0 is arbitraryDataEnabled — "blind signing" in MetaMask's
+       wording. We report it CLEAR: this device does not sign data it cannot
+       show you, which is the whole point of it, and claiming otherwise would
+       invite the host to skip its own warning. */
+    const uint8_t body[4] = { 0x00, 1, 0, 0 };
+    return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
+}
+
+static int cmd_get_address(const EthHooks *h, uint8_t p1,
+                           const uint8_t *data, size_t dlen,
+                           uint8_t *out, size_t out_cap, size_t *out_len) {
+    uint32_t path[ETHAPP_MAX_PATH];
+    uint8_t n = 0;
+    size_t used = 0;
+    if (parse_path(data, dlen, path, &n, &used) != 0)
+        return status_only(out, out_cap, out_len, SW_WRONG_DATA);
+
+    uint8_t pub[65];
+    uint8_t addr[20];
+    if (h->pubkey(h->ctx, pub, path, n) != 0 ||
+        h->address(h->ctx, addr, path, n) != 0)
+        return status_only(out, out_cap, out_len, SW_DEVICE_FAILURE);
+
+    /* P1=0x01 means the host wants the human to see it before it is used. */
+    if (p1 == 0x01 && h->confirm_address &&
+        !h->confirm_address(h->ctx, addr))
+        return status_only(out, out_cap, out_len, SW_DENIED);
+
+    /* 1 + 65 + 1 + 40, and a chaincode would follow if P2 asked for one.
+       P2=0x01 is NOT supported: returning a chain code would let the host
+       derive every child public key of this account for itself, and nothing
+       in this flow needs it. Refused rather than answered with zeros. */
+    uint8_t body[1 + 65 + 1 + 40];
+    body[0] = 65;
+    memcpy(body + 1, pub, 65);
+    body[66] = 40;
+    hex_ascii((char *)body + 67, addr, 20);
+    return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
+}
+
+static int cmd_sign_tx(EthSession *s, const EthHooks *h, uint8_t p1,
+                       const uint8_t *data, size_t dlen,
+                       uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (p1 == ETHAPP_P1_FIRST) {
+        ethapp_session_init(s);
+        size_t used = 0;
+        /* ETHAPP_ASSUMES_PATH_FIRST: the path precedes the transaction bytes
+           in the first chunk. See ethapp.h. */
+        if (parse_path(data, dlen, s->path, &s->path_len, &used) != 0)
+            return status_only(out, out_cap, out_len, SW_WRONG_DATA);
+        data += used;
+        dlen -= used;
+        s->in_progress = 1;
+    } else if (p1 == ETHAPP_P1_MORE) {
+        if (!s->in_progress)
+            return status_only(out, out_cap, out_len, SW_WRONG_DATA);
+    } else {
+        return status_only(out, out_cap, out_len, SW_WRONG_DATA);
+    }
+
+    if ((size_t)s->tx_len + dlen > ETHAPP_MAX_TX) {
+        /* Refuse and forget: a half-accumulated transaction must not be
+           signable by a later chunk. */
+        ethapp_session_init(s);
+        return status_only(out, out_cap, out_len, SW_WRONG_LENGTH);
+    }
+    memcpy(s->tx + s->tx_len, data, dlen);
+    s->tx_len = (uint16_t)(s->tx_len + dlen);
+
+    int done = ethapp_tx_complete(s->tx, s->tx_len);
+    if (done < 0) {
+        ethapp_session_init(s);
+        return status_only(out, out_cap, out_len, SW_WRONG_DATA);
+    }
+    if (done == 0) {
+        /* More to come. An empty success is how the client's loop continues. */
+        return status_only(out, out_cap, out_len, SW_OK);
+    }
+
+    /* Complete. Ask the human — this is where the engine simulates and the
+       screen shows the effect. */
+    if (!h->confirm_tx || !h->confirm_tx(h->ctx, s->tx, s->tx_len,
+                                         s->path, s->path_len)) {
+        ethapp_session_init(s);
+        return status_only(out, out_cap, out_len, SW_DENIED);
+    }
+
+    /* The signing hash: keccak over the transaction exactly as sent. For a
+       typed transaction that includes the type byte, which is already the
+       first byte of what we hold. */
+    uint8_t hash[32];
+    eita_keccak256(s->tx, s->tx_len, hash);
+
+    uint8_t r[32], sg[32], recid = 0;
+    int rc = h->sign(h->ctx, r, sg, &recid, s->path, s->path_len, hash);
+
+    /* The chain id lives inside the transaction; deriving `v` needs it, and
+       this layer does not parse RLP fields. So report the recovery id and let
+       the caller apply eth_v_for_tx — the client recomputes `v` from the
+       chain id it already knows anyway. */
+    uint8_t body[65];
+    body[0] = recid;
+    memcpy(body + 1, r, 32);
+    memcpy(body + 33, sg, 32);
+
+    ethapp_session_init(s);
+    if (rc != 0) return status_only(out, out_cap, out_len, SW_DEVICE_FAILURE);
+    return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
+}
+
+int ethapp_handle(EthSession *s, const EthHooks *h,
+                  const uint8_t *apdu, size_t len,
+                  uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (len < 4) return status_only(out, out_cap, out_len, SW_WRONG_LENGTH);
+
+    uint8_t cla = apdu[0], ins = apdu[1], p1 = apdu[2];
+    uint8_t lc = (len >= 5) ? apdu[4] : 0;
+    const uint8_t *data = apdu + 5;
+    size_t dlen = (len >= 5) ? (len - 5) : 0;
+
+    /* Lc must agree with what actually arrived. A disagreement means a framing
+       bug or a crafted packet, and trusting Lc over the real length is how a
+       parser reads past its buffer. */
+    if (len >= 5 && lc != dlen)
+        return status_only(out, out_cap, out_len, SW_WRONG_LENGTH);
+
+    if (cla != ETHAPP_CLA)
+        return status_only(out, out_cap, out_len, SW_CLA_UNSUPPORTED);
+
+    switch (ins) {
+    case ETHAPP_INS_GET_CONFIG:
+        return cmd_get_config(out, out_cap, out_len);
+    case ETHAPP_INS_GET_ADDRESS:
+        return cmd_get_address(h, p1, data, dlen, out, out_cap, out_len);
+    case ETHAPP_INS_SIGN_TX:
+        return cmd_sign_tx(s, h, p1, data, dlen, out, out_cap, out_len);
+    default:
+        /* SIGN_PERSONAL_MESSAGE (0x08) is deliberately not here yet: signing
+           a message this device cannot render is blind signing with extra
+           steps. 0x6d00 is what the client reads as "older app", and it
+           degrades rather than hanging. */
+        return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
+    }
+}

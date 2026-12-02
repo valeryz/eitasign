@@ -1,0 +1,115 @@
+/* ethapp.h — the Ledger Ethereum app's APDU commands, as a device.
+ *
+ * Sits on apdu.c's framing and answers what MetaMask asks. The commands and
+ * their field layouts come from the client implementation (ledgerjs
+ * `hw-app-eth`), because Ledger's own `ethapp.adoc` is 404 on its repository
+ * and the published docs carry none of it.
+ *
+ * Everything the device can actually DO arrives through `EthHooks`, so this
+ * file is pure protocol: it parses, it refuses, it formats, and it never
+ * touches a key or a screen. That is what makes it testable on a workstation
+ * with stub hooks, which is where protocol bugs are cheap to find.
+ *
+ * WHERE I AM GUESSING, AND WHY IT IS MARKED
+ * -----------------------------------------
+ * Two details live in hw-app-eth's `utils` module, which I could not read:
+ *
+ *   1. SIGN_TRANSACTION's first chunk — whether the derivation path precedes
+ *      the transaction bytes. Implemented as path-then-RLP, which is what
+ *      every other command in the set does and what the response layout
+ *      implies. `ETHAPP_ASSUMES_PATH_FIRST` marks it.
+ *   2. The `v` byte for typed (EIP-2718) transactions. A legacy transaction
+ *      gets EIP-155's recid + chainid*2 + 35; a typed one is believed to want
+ *      the bare parity. Getting this wrong yields a signature that verifies
+ *      locally and is REJECTED on chain, so `eth_v_for_tx` is one function
+ *      with the rule in one place, to be checked against a real MetaMask.
+ */
+#ifndef EITA_LEDGER_ETHAPP_H
+#define EITA_LEDGER_ETHAPP_H
+#include <stdint.h>
+#include <stddef.h>
+
+#define ETHAPP_CLA              0xe0
+#define ETHAPP_INS_GET_ADDRESS  0x02
+#define ETHAPP_INS_SIGN_TX      0x04
+#define ETHAPP_INS_GET_CONFIG   0x06
+#define ETHAPP_INS_SIGN_MSG     0x08
+
+/* P1 for SIGN_TRANSACTION. */
+#define ETHAPP_P1_FIRST     0x00
+#define ETHAPP_P1_MORE      0x80
+
+/* Status words. 0x9000 and the 0x6xxx shapes below are the ISO 7816 values
+   the client recognises; only 0x9000, 0x6a80 and 0x6d00 were visible in the
+   client source I read, the rest are the standard meanings. */
+#define SW_OK               0x9000
+#define SW_DENIED           0x6985   /* the user refused */
+#define SW_WRONG_DATA       0x6a80
+#define SW_WRONG_LENGTH     0x6700
+#define SW_INS_UNSUPPORTED  0x6d00
+#define SW_CLA_UNSUPPORTED  0x6e00
+#define SW_DEVICE_FAILURE   0x6f00
+
+#define ETHAPP_MAX_PATH   8
+/* A whole transaction, accumulated across chunks. Legacy transfers are ~110
+   bytes and an ERC-20 call ~180; this holds a large contract call without
+   pretending to hold an arbitrary one. Over this, the exchange is REFUSED —
+   never truncated, because a signature over a prefix of a transaction is a
+   signature over a different transaction. */
+#define ETHAPP_MAX_TX     2048
+
+typedef struct {
+    /* Derive the address at `path`. Return 0 on success. */
+    int (*address)(void *ctx, uint8_t out[20], const uint32_t *path, uint32_t n);
+    /* Sign `hash` with the key at `path`. Return 0 on success. */
+    int (*sign)(void *ctx, uint8_t r[32], uint8_t s[32], uint8_t *recid,
+                const uint32_t *path, uint32_t n, const uint8_t hash[32]);
+    /* The uncompressed public key (65 bytes) at `path`. Return 0 on success. */
+    int (*pubkey)(void *ctx, uint8_t out[65], const uint32_t *path, uint32_t n);
+
+    /* Ask the user to approve showing this address. Return non-zero to
+       approve. Called only when the host sets P1=0x01, which is what MetaMask
+       does when a human is adding an account. */
+    int (*confirm_address)(void *ctx, const uint8_t addr[20]);
+
+    /* Ask the user to approve signing. `raw` is the complete transaction as
+       the host sent it. Return non-zero to approve.
+       This is where the engine runs: simulate against the witness, render the
+       effect, wait for the buttons. A hook that returns 1 without asking is a
+       blind signer, which is the thing this project exists not to be. */
+    int (*confirm_tx)(void *ctx, const uint8_t *raw, size_t len,
+                      const uint32_t *path, uint32_t n);
+
+    void *ctx;
+} EthHooks;
+
+/* Per-connection state: the transaction accumulated across chunks. */
+typedef struct {
+    uint8_t  tx[ETHAPP_MAX_TX];
+    uint16_t tx_len;
+    uint32_t path[ETHAPP_MAX_PATH];
+    uint8_t  path_len;
+    uint8_t  in_progress;
+} EthSession;
+
+void ethapp_session_init(EthSession *s);
+
+/* Handle one complete APDU. Writes the response body followed by the two
+   status bytes into `out`, and sets `*out_len`. Always produces a response —
+   a refusal is a status word, never silence, because a host left waiting
+   cannot tell a refusal from a broken device.
+   Returns 0 if a response was written, -1 if `out_cap` was too small. */
+int ethapp_handle(EthSession *s, const EthHooks *h,
+                  const uint8_t *apdu, size_t len,
+                  uint8_t *out, size_t out_cap, size_t *out_len);
+
+/* Is `buf` a complete RLP item (or EIP-2718 typed envelope)? Returns 1 when
+   the declared length is present, 0 when more bytes are needed, -1 when the
+   encoding is malformed. How the device knows a chunked transaction has
+   finished arriving: the host does not say. */
+int ethapp_tx_complete(const uint8_t *buf, size_t len);
+
+/* The `v` byte to report. `type` is 0 for legacy, else the EIP-2718 type. */
+uint64_t eth_v_for_tx(uint8_t recid, uint64_t chain_id, uint8_t type);
+
+#endif

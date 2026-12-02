@@ -1,0 +1,304 @@
+/* test_ethapp.c — the command layer, with stub hooks.
+ *
+ * Pure protocol, so the hooks are stubs that record what they were asked and
+ * answer predictably. That makes the interesting questions decidable here:
+ * does a refused confirmation produce 0x6985 and no signature, does a chunked
+ * transaction reassemble into exactly the bytes the host sent, and does a
+ * malformed length get refused rather than read past.
+ */
+#include <stdio.h>
+#include <string.h>
+#include "ethapp.h"
+
+void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
+
+static int fails = 0;
+#define CHECK(cond, ...) do { if (!(cond)) { \
+    printf("  FAIL "); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
+
+/* ---- stub hooks -------------------------------------------------------- */
+
+struct Stub {
+    int approve_address;
+    int approve_tx;
+    int confirm_tx_calls;
+    uint8_t  seen_tx[ETHAPP_MAX_TX];
+    size_t   seen_len;
+    uint32_t seen_path[ETHAPP_MAX_PATH];
+    uint32_t seen_path_len;
+    int sign_calls;
+};
+
+static int s_address(void *ctx, uint8_t out[20], const uint32_t *path, uint32_t n) {
+    (void)ctx;
+    /* Deterministic in the path, so a wrong path shows up as a wrong address. */
+    memset(out, 0, 20);
+    for (uint32_t i = 0; i < n; i++) out[i % 20] ^= (uint8_t)(path[i] ^ (path[i] >> 24));
+    out[19] = (uint8_t)n;
+    return 0;
+}
+static int s_pubkey(void *ctx, uint8_t out[65], const uint32_t *path, uint32_t n) {
+    (void)ctx; (void)path;
+    memset(out, 0xab, 65);
+    out[0] = 0x04;
+    out[64] = (uint8_t)n;
+    return 0;
+}
+static int s_sign(void *ctx, uint8_t r[32], uint8_t s[32], uint8_t *recid,
+                  const uint32_t *path, uint32_t n, const uint8_t hash[32]) {
+    struct Stub *st = (struct Stub *)ctx;
+    st->sign_calls++;
+    (void)path; (void)n;
+    memcpy(r, hash, 32);                 /* so the test can see which hash */
+    memset(s, 0x5c, 32);
+    *recid = 1;
+    return 0;
+}
+static int s_confirm_address(void *ctx, const uint8_t addr[20]) {
+    (void)addr;
+    return ((struct Stub *)ctx)->approve_address;
+}
+static int s_confirm_tx(void *ctx, const uint8_t *raw, size_t len,
+                        const uint32_t *path, uint32_t n) {
+    struct Stub *st = (struct Stub *)ctx;
+    st->confirm_tx_calls++;
+    st->seen_len = len > sizeof st->seen_tx ? sizeof st->seen_tx : len;
+    memcpy(st->seen_tx, raw, st->seen_len);
+    st->seen_path_len = n;
+    for (uint32_t i = 0; i < n && i < ETHAPP_MAX_PATH; i++) st->seen_path[i] = path[i];
+    return st->approve_tx;
+}
+
+static void hooks_init(EthHooks *h, struct Stub *st) {
+    memset(st, 0, sizeof *st);
+    st->approve_address = 1;
+    st->approve_tx = 1;
+    h->address = s_address;
+    h->pubkey = s_pubkey;
+    h->sign = s_sign;
+    h->confirm_address = s_confirm_address;
+    h->confirm_tx = s_confirm_tx;
+    h->ctx = st;
+}
+
+static uint16_t sw_of(const uint8_t *out, size_t len) {
+    return (uint16_t)((out[len - 2] << 8) | out[len - 1]);
+}
+
+/* EIP-155's example transaction: 0xec + 44 payload bytes = 46 total. */
+static const uint8_t TX[] = {
+    0xec,0x09,0x85,0x04,0xa8,0x17,0xc8,0x00,0x82,0x52,0x08,0x94,
+    0x35,0x35,0x35,0x35,0x35,0x35,0x35,0x35,0x35,0x35,
+    0x35,0x35,0x35,0x35,0x35,0x35,0x35,0x35,0x35,0x35,
+    0x88,0x0d,0xe0,0xb6,0xb3,0xa7,0x64,0x00,0x00,0x80,0x01,0x80,0x80
+};
+
+/* path m/44'/60'/0'/0/0 serialised: count then 4-byte BE indices */
+static const uint8_t PATH[] = {
+    5,
+    0x80,0,0,44, 0x80,0,0,60, 0x80,0,0,0, 0,0,0,0, 0,0,0,0
+};
+
+static size_t build(uint8_t *apdu, uint8_t ins, uint8_t p1,
+                    const uint8_t *data, size_t dlen) {
+    apdu[0] = ETHAPP_CLA; apdu[1] = ins; apdu[2] = p1; apdu[3] = 0x00;
+    apdu[4] = (uint8_t)dlen;
+    if (dlen) memcpy(apdu + 5, data, dlen);
+    return 5 + dlen;
+}
+
+int main(void) {
+    EthHooks h; struct Stub st;
+    EthSession sess;
+    uint8_t out[512]; size_t olen = 0;
+    uint8_t apdu[512];
+
+    /* ---- GET_APP_CONFIGURATION ---------------------------------------- */
+    printf("GET_APP_CONFIGURATION:\n");
+    hooks_init(&h, &st); ethapp_session_init(&sess);
+    {
+        size_t n = build(apdu, ETHAPP_INS_GET_CONFIG, 0, NULL, 0);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(olen == 6, "4 body bytes + status, got %zu", olen);
+        CHECK(sw_of(out, olen) == SW_OK, "0x9000, got 0x%04x", sw_of(out, olen));
+        CHECK((out[0] & 0x01) == 0,
+              "arbitraryDataEnabled must be CLEAR — this device does not blind sign");
+        printf("  ok   version %u.%u.%u, blind signing not advertised\n",
+               out[1], out[2], out[3]);
+    }
+
+    /* ---- GET_PUBLIC_ADDRESS ------------------------------------------- */
+    printf("GET_PUBLIC_ADDRESS:\n");
+    {
+        size_t n = build(apdu, ETHAPP_INS_GET_ADDRESS, 0x00, PATH, sizeof PATH);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_OK, "0x9000, got 0x%04x", sw_of(out, olen));
+        CHECK(out[0] == 65, "pubkey length byte is 65, got %u", out[0]);
+        CHECK(out[66] == 40, "address length byte is 40, got %u", out[66]);
+        CHECK(olen == 1 + 65 + 1 + 40 + 2, "body layout, got %zu", olen);
+        /* the address field is lowercase hex ASCII, no 0x */
+        int ascii = 1;
+        for (int i = 0; i < 40; i++) {
+            char c = (char)out[67 + i];
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) ascii = 0;
+        }
+        CHECK(ascii, "address is lowercase hex ASCII without 0x");
+        printf("  ok   65-byte pubkey, 40-char ASCII address\n");
+    }
+    {
+        /* P1=0x01 asks the human. A refusal must be 0x6985 with no address. */
+        st.approve_address = 0;
+        size_t n = build(apdu, ETHAPP_INS_GET_ADDRESS, 0x01, PATH, sizeof PATH);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_DENIED, "refusal is 0x6985, got 0x%04x",
+              sw_of(out, olen));
+        CHECK(olen == 2, "a refusal carries no address, got %zu bytes", olen);
+        printf("  ok   P1=0x01 asks, and a refusal returns 0x6985 with no data\n");
+        st.approve_address = 1;
+    }
+    {
+        /* A path claiming more components than the data holds. */
+        uint8_t bad[] = { 5, 0x80,0,0,44 };     /* says 5, carries 1 */
+        size_t n = build(apdu, ETHAPP_INS_GET_ADDRESS, 0x00, bad, sizeof bad);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_WRONG_DATA, "truncated path refused, got 0x%04x",
+              sw_of(out, olen));
+        printf("  ok   a path longer than its data is refused\n");
+    }
+
+    /* ---- SIGN_TRANSACTION, one chunk ---------------------------------- */
+    printf("SIGN_TRANSACTION:\n");
+    hooks_init(&h, &st); ethapp_session_init(&sess);
+    {
+        uint8_t data[sizeof PATH + sizeof TX];
+        memcpy(data, PATH, sizeof PATH);
+        memcpy(data + sizeof PATH, TX, sizeof TX);
+        size_t n = build(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_FIRST, data, sizeof data);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_OK, "0x9000, got 0x%04x", sw_of(out, olen));
+        CHECK(olen == 65 + 2, "v + r + s, got %zu", olen);
+        CHECK(st.confirm_tx_calls == 1, "the human was asked exactly once, %d",
+              st.confirm_tx_calls);
+        CHECK(st.seen_len == sizeof TX && memcmp(st.seen_tx, TX, sizeof TX) == 0,
+              "confirm saw the transaction exactly as sent");
+        CHECK(st.seen_path_len == 5 && st.seen_path[0] == (0x80000000u | 44),
+              "confirm saw the derivation path");
+        /* the stub returns the hash as r, so this checks WHAT was signed */
+        uint8_t want[32];
+        eita_keccak256(TX, sizeof TX, want);
+        CHECK(memcmp(out + 1, want, 32) == 0,
+              "the signed hash is keccak256 of the transaction as sent");
+        printf("  ok   one chunk: signed keccak(tx), asked once, path seen\n");
+    }
+
+    /* ---- chunked ------------------------------------------------------- */
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        /* first chunk: path + 20 bytes of tx; then the rest */
+        uint8_t first[sizeof PATH + 20];
+        memcpy(first, PATH, sizeof PATH);
+        memcpy(first + sizeof PATH, TX, 20);
+        size_t n = build(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_FIRST, first, sizeof first);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_OK && olen == 2,
+              "an incomplete transaction gets a bare 0x9000, got %zu bytes 0x%04x",
+              olen, sw_of(out, olen));
+        CHECK(st.confirm_tx_calls == 0, "the human is not asked until it is complete");
+
+        n = build(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_MORE,
+                  TX + 20, sizeof TX - 20);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_OK, "the last chunk signs, got 0x%04x",
+              sw_of(out, olen));
+        CHECK(olen == 67, "v + r + s");
+        CHECK(st.confirm_tx_calls == 1, "asked once, after the last chunk");
+        CHECK(st.seen_len == sizeof TX && memcmp(st.seen_tx, TX, sizeof TX) == 0,
+              "the reassembled transaction equals what was sent");
+        printf("  ok   two chunks reassemble, and only the complete tx is confirmed\n");
+    }
+
+    /* ---- refusal ------------------------------------------------------- */
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        st.approve_tx = 0;
+        uint8_t data[sizeof PATH + sizeof TX];
+        memcpy(data, PATH, sizeof PATH);
+        memcpy(data + sizeof PATH, TX, sizeof TX);
+        size_t n = build(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_FIRST, data, sizeof data);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_DENIED, "0x6985, got 0x%04x", sw_of(out, olen));
+        CHECK(olen == 2, "no signature bytes on refusal, got %zu", olen);
+        CHECK(st.sign_calls == 0, "SIGNING MUST NOT HAPPEN when refused, %d calls",
+              st.sign_calls);
+        printf("  ok   a refusal returns 0x6985 and never calls sign\n");
+    }
+
+    /* ---- a continuation with no first chunk ---------------------------- */
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        size_t n = build(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_MORE, TX, sizeof TX);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_WRONG_DATA, "orphan continuation refused, got 0x%04x",
+              sw_of(out, olen));
+        CHECK(st.sign_calls == 0, "and nothing was signed");
+        printf("  ok   a continuation with no first chunk is refused\n");
+    }
+
+    /* ---- CLA / INS / Lc ------------------------------------------------ */
+    printf("malformed:\n");
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        size_t n = build(apdu, ETHAPP_INS_GET_CONFIG, 0, NULL, 0);
+        apdu[0] = 0xb0;
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_CLA_UNSUPPORTED, "wrong CLA -> 0x6e00");
+
+        n = build(apdu, 0x42, 0, NULL, 0);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_INS_UNSUPPORTED, "unknown INS -> 0x6d00");
+
+        n = build(apdu, ETHAPP_INS_SIGN_MSG, 0, NULL, 0);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_INS_UNSUPPORTED,
+              "SIGN_PERSONAL_MESSAGE is refused, not faked");
+
+        /* Lc disagreeing with the real length must not be trusted. */
+        n = build(apdu, ETHAPP_INS_GET_ADDRESS, 0x00, PATH, sizeof PATH);
+        apdu[4] = 0x60;                       /* claims 96 bytes */
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_WRONG_LENGTH, "a lying Lc -> 0x6700, got 0x%04x",
+              sw_of(out, olen));
+
+        n = 3;                                 /* shorter than a header */
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_WRONG_LENGTH, "a 3-byte APDU -> 0x6700");
+        printf("  ok   CLA, INS, lying Lc and a short APDU all refused\n");
+    }
+
+    /* ---- the RLP completeness probe ------------------------------------ */
+    printf("tx completeness:\n");
+    {
+        CHECK(ethapp_tx_complete(TX, sizeof TX) == 1, "the full legacy tx is complete");
+        for (size_t i = 1; i < sizeof TX; i++)
+            CHECK(ethapp_tx_complete(TX, i) == 0, "a %zu-byte prefix is incomplete", i);
+        uint8_t over[sizeof TX + 1];
+        memcpy(over, TX, sizeof TX); over[sizeof TX] = 0x00;
+        CHECK(ethapp_tx_complete(over, sizeof over) == -1,
+              "trailing bytes past the encoding are malformed, not complete");
+        /* a typed (EIP-2718) envelope: type byte then a list */
+        uint8_t typed[4] = { 0x02, 0xc2, 0x01, 0x02 };
+        CHECK(ethapp_tx_complete(typed, 4) == 1, "a typed envelope completes");
+        CHECK(ethapp_tx_complete(typed, 3) == 0, "...and is incomplete one byte short");
+        /* an RLP string is not a transaction */
+        uint8_t str[2] = { 0x82, 0x01 };
+        CHECK(ethapp_tx_complete(str, 2) == -1, "an RLP string is refused");
+        /* a non-canonical long form: declares 1 byte via the long encoding */
+        uint8_t noncanon[3] = { 0xf8, 0x01, 0x00 };
+        CHECK(ethapp_tx_complete(noncanon, 3) == -1,
+              "a long form declaring under 56 bytes is refused");
+        printf("  ok   prefixes, trailing bytes, typed envelopes, non-canonical forms\n");
+    }
+
+    printf("---\nethapp: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);
+    return fails != 0;
+}
