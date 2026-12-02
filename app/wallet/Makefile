@@ -33,10 +33,10 @@ SECP_RV32_DEFS := -DENABLE_MODULE_RECOVERY=1 -DUSE_FORCE_WIDEMUL_INT64=1 \
 
 BUILD := build
 
-.PHONY: test sha512 bip32 sign rv32 all clean
+.PHONY: test sha512 bip32 sign wallet rv32 all clean
 all: test
 
-test: sha512 bip32 sign
+test: sha512 bip32 sign wallet
 
 ## SHA-512 and HMAC: FIPS 180-4 and RFC 4231 vectors, then every message
 ## length 0..256 against Python's hashlib (an independent implementation),
@@ -71,6 +71,17 @@ $(BUILD)/test_sign: sign.c bip32.c sha512.c test_sign.c sign.h bip32.h | $(BUILD
 	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ sign.c bip32.c sha512.c test_sign.c \
 	  $(LEANC)/keccak.c $(SECP_A)
 
+## The firmware-facing surface: two calls, and no private key crossing the FFI
+## boundary. The check that matters is that a signature made at a path recovers
+## to the address derived at that path — through secp256k1_ecdsa_recover, which
+## the signing path does not use, so it is an independent route to the answer.
+wallet: $(BUILD)/test_wallet
+	$(BUILD)/test_wallet
+
+$(BUILD)/test_wallet: wallet.c sign.c bip32.c sha512.c test_wallet.c wallet.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ wallet.c sign.c bip32.c sha512.c \
+	  test_wallet.c $(LEANC)/keccak.c $(SECP_A)
+
 ## ...and the same sources for the board, which is a different ABI (ILP32) and
 ## a different libsecp256k1 configuration. Compile-only: correctness is the
 ## host's job, this answers "does it build, and how big is it".
@@ -80,6 +91,8 @@ rv32: | $(BUILD)
 	  -c bip32.c -o $(BUILD)/bip32.rv32.o
 	$(RV32_CC) $(RV32_FLAGS) -I. -I$(EVM)/rv32/include -I$(SECP)/include \
 	  -c sign.c -o $(BUILD)/sign.rv32.o
+	$(RV32_CC) $(RV32_FLAGS) -I. -I$(EVM)/rv32/include -I$(SECP)/include \
+	  -c wallet.c -o $(BUILD)/wallet.rv32.o
 	printf 'int printf(const char *, ...);\n' > $(BUILD)/secp_printf.h
 	$(RV32_CC) $(RV32_FLAGS) -include $(BUILD)/secp_printf.h \
 	  -I$(SECP) -I$(SECP)/src -I$(SECP)/include -I$(EVM)/rv32/include \
@@ -92,7 +105,7 @@ rv32: | $(BUILD)
 	  $(SECP_RV32_DEFS) -c $(SECP)/src/precomputed_ecmult_gen.c -o $(BUILD)/pre_gen.rv32.o
 	echo "rv32 signing core, text+data+bss per object:"
 	$(RV32_SIZE) -t $(BUILD)/sha512.rv32.o $(BUILD)/bip32.rv32.o \
-	  $(BUILD)/sign.rv32.o $(BUILD)/secp256k1.rv32.o \
+	  $(BUILD)/sign.rv32.o $(BUILD)/wallet.rv32.o $(BUILD)/secp256k1.rv32.o \
 	  $(BUILD)/pre_ecmult.rv32.o $(BUILD)/pre_gen.rv32.o
 
 $(BUILD):
