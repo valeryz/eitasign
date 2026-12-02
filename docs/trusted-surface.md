@@ -173,6 +173,59 @@ four limbs, at the limb 0/1 seam (2^63 and 2^64 → 192 and 191) and at zero.
 
 ---
 
+### The signing core — `app/wallet/` — tested
+
+Every claim in `app/wallet` is checked against a vector someone else computed,
+because a key derivation that agrees only with itself is worth nothing:
+
+* SHA-512 and HMAC-SHA512 — FIPS 180-4, RFC 4231 cases 1/2/6 (case 6's key is
+  longer than the block, the case naive HMAC gets wrong), and every message
+  length 0..256 against Python's `hashlib`. That sweep is what covers the
+  padding boundaries; 111 bytes is where `0x80` leaves no room for the length
+  field and padding must spill into a second block.
+* BIP-32 — the **12 official test vectors**, including vector 3, whose master
+  key has a leading zero byte and which breaks implementations that trim.
+* ECDSA — **EIP-155's worked example**, r/s/v exact. The test checks the
+  VECTOR before the code: `keccak256(signing data)` must equal the published
+  signing hash, which caught a wrong hash I had from memory.
+* RFC 6979 determinism — not for reproducibility but because this device has
+  no entropy it can trust across a reset, and a repeated random nonce leaks
+  the key outright.
+* `wallet_sign` at a path recovers to `wallet_address` at that path, through
+  `secp256k1_ecdsa_recover` — a route the signer does not use. This is the
+  only check tying "the address the screen showed" to "the key that signed".
+
+**On silicon (2026-12-02): `SIGNING SELFTEST PASS`**, and the board derived
+`m/44'/60'/0'/0/0` to the same address as the host, byte for byte. That
+agreement is the point: on rv32 libsecp256k1 compiles `field_10x26` /
+`scalar_8x32` where the host uses `field_5x52` / `scalar_4x64`, so the host
+suite cannot exercise the arithmetic the device actually runs.
+
+**Still trusted, not proved.** None of this is verified in Lean — it is
+libsecp256k1 (an audited library, but trusted here), a hand-written SHA-512,
+and hand-written BIP-32, all held to published vectors. Vectors show agreement
+on the cases chosen; they do not bound behaviour on the cases nobody chose.
+
+**And two properties the mechanism does not yet have:**
+
+1. **The root secret is not device-bound yet.** The intended seed comes from
+   the keystore wrapping a fixed domain constant with hardware-held key
+   material — deterministic, so the address survives a reboot with nothing
+   stored and nothing extractable. That is not wired up: the board above ran
+   `--features dev-seed`, a **fixed, public seed in the source tree**, and
+   said so in its log. The default build has no seed and refuses to have an
+   account rather than inventing one.
+2. **Even once wired, this board cannot hold the claim.** Its keystore is in
+   developer mode (`Chaff result is all-0`, `KEYSTORE.ERASED` in the boot
+   log), so the wrapping key is not the secret a provisioned part would have.
+   "Cannot be extracted from the device" is the design, not yet the state.
+
+There is also no mnemonic, by choice: nothing to type and nothing to leak, at
+the cost that the key cannot be restored if the board dies. The confirmation
+UI has to say that rather than imply it.
+
+---
+
 ## 4. Trusted — the honest list
 
 ### In the backend
