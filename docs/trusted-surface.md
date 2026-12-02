@@ -138,15 +138,26 @@ reference line for line. That is 33 programs over about twenty opcodes, not a
 test suite: the engine's 30k GeneralStateTests have never run against this
 backend.
 
-**On silicon, the board has run the first seven checks only** — the
-arithmetic, the helper-call path and `gas(ADD)`, which is the build that was
-flashed when the five bring-up bugs were fixed. Everything added since (the
-two jump checks, the SSTORE schedule, and the signed-compare, EXP and CLZ
-checks) is QEMU-verified and nothing more. An earlier draft of this section
-said "the same source passes on a dabao board", which rounded seven up to
-fifteen; the distinction is worth keeping exactly, because QEMU *emulates*
-misaligned loads and stores while this core traps them — so a QEMU pass is
-silent on the one failure class that cost the first board run.
+**On silicon: 15/15, on 2026-12-02.** A bao1x board running the packaged
+app printed every check `ok` and `SELFTEST PASS (ADD program gas_used = 24)`,
+matching the host and QEMU runs line for line — the arithmetic, the two jump
+checks, the SSTORE schedule, and the signed-compare, EXP and CLZ checks that
+close the uncovered set.
+
+This is the evidence that was missing, and it is missing no longer for a
+specific reason: QEMU *emulates* misaligned loads and stores while this core
+traps them, so every earlier green QEMU run was silent on the one failure
+class that cost the first board run. The three hand-written sequences
+(`clz64`, `sltSigned256`, the aliased `mulReg`) had never faced it. Now they
+have, including `sltSigned256`'s two stack spills — the only fused sequence
+here that touches memory at all.
+
+What the run does **not** establish: it executed 33 programs, so it exercised
+the accesses on those programs' paths, not all 4,909 the audit counts. A
+misaligned access on a path no self-test program reaches would still be
+waiting. Silicon has upgraded the alignment claim from "two static analyses
+agree" to "two static analyses agree and the covered paths run"; it has not
+turned it into a proof.
 
 Checks 10-14 (`SLT-signed`, `SGT-signed`, `EXP`, `gas(EXP)==81`, `CLZ`) exist
 because coverage closing to 150/150 added three hand-written lowerings, and a
@@ -210,7 +221,8 @@ four limbs, at the limb 0/1 seam (2^63 and 2^64 → 192 and 191) and at zero.
      moves.
 
    All three are `native_decide`-covered and differentially tested against the
-   ARM64 engine on the host and under QEMU. None is proved. They are newer and
+   ARM64 engine on the host, under QEMU, and — since 2026-12-02 — on a bao1x
+   board. None is proved. They are newer and
    more intricate than anything in item 1, and `sltSigned256` is the sequence
    in this backend most likely to be wrong in a way the self-test misses, even
    with the 12 programs now aimed at it.

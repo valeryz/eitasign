@@ -61,6 +61,13 @@ eita:   CLZ           ok
 eita: SELFTEST PASS (ADD program gas_used = 24)
 ```
 
+That is the real output of a bao1x board on 2026-12-02 — 15 checks over 33
+programs, agreeing with the ARM64 reference and with `qemu-system-riscv32`
+line for line. It matters that this ran on silicon rather than only under
+QEMU: the core traps misaligned loads and stores and QEMU emulates them, so a
+green QEMU run says nothing about the failure class that killed the first
+board run.
+
 The list is not written out here or in this app: `eita_selftest_check(i)` in
 the engine owns the names and returns NULL past the last one, so adding a
 check cannot leave the firmware printing a short list — which is what happened
