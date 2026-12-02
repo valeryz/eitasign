@@ -1,0 +1,337 @@
+//! What the signing device puts on its screen.
+//!
+//! Generic over an embedded-graphics `DrawTarget<Color = Gray2>`, so the same
+//! code draws into the panel's framebuffer on the device and into an image
+//! file on a workstation (`cargo run --features std --bin dump`). Reviewing a
+//! confirmation screen means looking at it, and that should not require
+//! hardware.
+//!
+//! # The layout's one job
+//!
+//! A person holding this device is deciding whether to sign. The screen has to
+//! make three things unmissable, in this order:
+//!
+//!   1. whether the device knows what the transaction does,
+//!   2. what it does,
+//!   3. what it costs.
+//!
+//! So the effect block is given the most room and the warning band sits above
+//! everything, in inverse video, where it cannot be scrolled past. A screen
+//! that showed the fields prettily and buried "I could not simulate this"
+//! would be worse than no screen, because it would look like confirmation.
+//!
+//! # Gray levels
+//!
+//! `Gray2` has four levels but a partial refresh only renders two: levels 2
+//! and 3 show white, 0 and 1 black (epd-3in7's framebuffer docs). Everything
+//! here therefore uses only `BLACK` and `WHITE`, so a confirmation drawn with
+//! a fast partial refresh looks the same as one drawn with a full refresh.
+//! Grays would appear during review and vanish on the next page.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+use embedded_graphics::{
+    mono_font::{ascii::FONT_6X10, ascii::FONT_8X13_BOLD, ascii::FONT_9X15_BOLD, MonoTextStyle},
+    pixelcolor::{Gray2, GrayColor},
+    prelude::*,
+    primitives::{Line, PrimitiveStyle, Rectangle},
+    text::{Alignment, Baseline, Text},
+};
+
+pub mod model;
+pub use model::{Change, Effect, TxSummary, Warning};
+
+#[cfg(feature = "std")]
+pub mod host;
+
+/// The panel this is laid out for. Not imported from the driver: the renderer
+/// stays free of it, and a different panel changes these two numbers.
+pub const WIDTH: u32 = 280;
+pub const HEIGHT: u32 = 480;
+
+const MARGIN: i32 = 6;
+/// An address at FONT_6X10 is 42 x 6 = 252 px, which fits 280 minus margins.
+/// Checked by `address_fits_on_one_line` rather than asserted in a comment.
+pub(crate) const ADDR_CHARS_PER_LINE: usize = 42;
+
+fn black() -> Gray2 { Gray2::BLACK }
+fn white() -> Gray2 { Gray2::WHITE }
+
+/// A band of inverse video: filled black with white text. Returns the y below it.
+fn band<D>(d: &mut D, y: i32, h: i32, text: &str) -> Result<i32, D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    Rectangle::new(Point::new(0, y), Size::new(WIDTH, h as u32))
+        .into_styled(PrimitiveStyle::with_fill(black()))
+        .draw(d)?;
+    Text::with_alignment(
+        text,
+        Point::new(WIDTH as i32 / 2, y + h / 2),
+        MonoTextStyle::new(&FONT_8X13_BOLD, white()),
+        Alignment::Center,
+    )
+    .draw(d)?;
+    Ok(y + h)
+}
+
+/// A label above a value, the value in a larger face. Returns the y below.
+fn field<D>(d: &mut D, y: i32, label: &str, value: &str) -> Result<i32, D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    Text::with_baseline(
+        label,
+        Point::new(MARGIN, y),
+        MonoTextStyle::new(&FONT_6X10, black()),
+        Baseline::Top,
+    )
+    .draw(d)?;
+    Text::with_baseline(
+        value,
+        Point::new(MARGIN, y + 11),
+        MonoTextStyle::new(&FONT_9X15_BOLD, black()),
+        Baseline::Top,
+    )
+    .draw(d)?;
+    Ok(y + 11 + 16)
+}
+
+/// A label and value on one line, value right-aligned. Returns the y below.
+fn row<D>(d: &mut D, y: i32, label: &str, value: &str) -> Result<i32, D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    let style = MonoTextStyle::new(&FONT_6X10, black());
+    Text::with_baseline(label, Point::new(MARGIN, y), style, Baseline::Top).draw(d)?;
+    Text::with_alignment(
+        value,
+        Point::new(WIDTH as i32 - MARGIN, y + 7),
+        style,
+        Alignment::Right,
+    )
+    .draw(d)?;
+    Ok(y + 11)
+}
+
+/// An address, wrapped. Monospace and unbroken: a person compares these digit
+/// by digit against another screen, and inserted spaces or ellipses in the
+/// middle are exactly what an attacker substituting a lookalike address wants.
+fn address<D>(d: &mut D, y: i32, addr: &str) -> Result<i32, D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    let style = MonoTextStyle::new(&FONT_6X10, black());
+    let mut y = y;
+    let bytes = addr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let end = core::cmp::min(i + ADDR_CHARS_PER_LINE, bytes.len());
+        // Safe: addresses are ASCII hex, so every split is a char boundary.
+        let line = core::str::from_utf8(&bytes[i..end]).unwrap_or("?");
+        Text::with_baseline(line, Point::new(MARGIN, y), style, Baseline::Top).draw(d)?;
+        y += 11;
+        i = end;
+    }
+    Ok(y)
+}
+
+fn rule<D>(d: &mut D, y: i32) -> Result<i32, D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    Line::new(Point::new(MARGIN, y), Point::new(WIDTH as i32 - MARGIN, y))
+        .into_styled(PrimitiveStyle::with_stroke(black(), 1))
+        .draw(d)?;
+    Ok(y + 4)
+}
+
+/// The label and value for the largest text on the screen.
+///
+/// **Not simply `tx.value`.** On an ERC-20 transfer the value field is `0 ETH`
+/// while 250 USDC moves, so a screen headlining the value field says "0 ETH"
+/// in its biggest type and tells the person the opposite of what is
+/// happening. That is the classic hardware-wallet failure and the thing this
+/// device exists to avoid — so when the engine simulated the transaction, the
+/// headline is the first thing the signer GIVES UP, and the value field is
+/// demoted to an ordinary row.
+///
+/// Derived here rather than passed in, so no caller can choose a flattering
+/// headline for a transaction that does something else.
+pub fn headline<'a>(tx: &'a TxSummary<'a>) -> (&'a str, &'a str, &'a str) {
+    if let Effect::Simulated { changes, .. } = &tx.effect {
+        for c in changes.iter() {
+            // "yours" and outgoing: what the person is parting with.
+            let mine = c.subject.starts_with("your");
+            let out = c.delta.starts_with('-');
+            // Skip a pure fee line: it is shown as Max fee already, and
+            // headlining the fee would bury the transfer underneath it.
+            let fee_only = c.subject.eq_ignore_ascii_case("your ETH")
+                && changes.len() > 1
+                && !tx.value.starts_with('0');
+            if mine && out && !fee_only {
+                // The unit lives in the subject ("your USDC"); carried
+                // separately and drawn after the number, because building
+                // "-250.00 USDC" would need an allocator this does not have.
+                let unit = c.subject.strip_prefix("your ").unwrap_or("");
+                return ("You send", c.delta, unit);
+            }
+        }
+    }
+    // The fallback already carries its unit: "1.5 ETH".
+    ("Send", tx.value, "")
+}
+
+/// Which warnings a summary earns. Derived from the content rather than passed
+/// in, so a caller cannot forget one.
+pub fn warnings_for(tx: &TxSummary, dev_key: bool) -> [Option<Warning>; 4] {
+    let mut out = [None; 4];
+    let mut n = 0;
+    let mut push = |w: Warning, out: &mut [Option<Warning>; 4], n: &mut usize| {
+        if *n < out.len() {
+            out[*n] = Some(w);
+            *n += 1;
+        }
+    };
+    match tx.effect {
+        Effect::Unsimulated { .. } => push(Warning::NotSimulated, &mut out, &mut n),
+        Effect::Reverts { .. } => push(Warning::Reverts, &mut out, &mut n),
+        Effect::Simulated { .. } => {}
+    }
+    if dev_key {
+        push(Warning::DevKey, &mut out, &mut n);
+    }
+    out
+}
+
+/// Draw a confirmation screen. `dev_key` adds the development-key warning —
+/// passed in because only the firmware knows how its seed was obtained.
+pub fn draw_confirm<D>(d: &mut D, tx: &TxSummary, dev_key: bool) -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    d.clear(white())?;
+
+    let mut y = band(d, 0, 18, "REVIEW TRANSACTION")?;
+
+    // Warnings first, above everything, in inverse video. Anything that makes
+    // the signature mean less than it appears to belongs here.
+    for w in warnings_for(tx, dev_key).iter().flatten() {
+        y = band(d, y, 16, w.text())?;
+    }
+    y += 4;
+
+    let (hl_label, hl_value, hl_unit) = headline(tx);
+    let after = field(d, y, hl_label, hl_value)?;
+    if !hl_unit.is_empty() {
+        // Same baseline as the value, one space past it.
+        let x = MARGIN + (hl_value.len() as i32 + 1) * 9;
+        Text::with_baseline(
+            hl_unit,
+            Point::new(x, y + 11),
+            MonoTextStyle::new(&FONT_9X15_BOLD, black()),
+            Baseline::Top,
+        )
+        .draw(d)?;
+    }
+    y = after;
+    y += 2;
+    // When the headline came from the effect, the raw value field still has
+    // to be visible — it is what the host asked for, and a mismatch between
+    // the two is itself information.
+    if hl_value != tx.value {
+        y = row(d, y, "Value field", tx.value)?;
+        y += 2;
+    }
+
+    match tx.to {
+        Some(to) => {
+            let label = match tx.to_label {
+                Some(name) => name,
+                None => "To",
+            };
+            Text::with_baseline(
+                label,
+                Point::new(MARGIN, y),
+                MonoTextStyle::new(&FONT_6X10, black()),
+                Baseline::Top,
+            )
+            .draw(d)?;
+            y = address(d, y + 11, to)?;
+        }
+        None => {
+            y = field(d, y, "To", "NEW CONTRACT")?;
+        }
+    }
+    y += 2;
+
+    if let Some(call) = tx.call {
+        y = row(d, y, "Call", call)?;
+    }
+    y = row(d, y, "Network", tx.network)?;
+    y = row(d, y, "Max fee", tx.max_fee)?;
+    y = rule(d, y + 2)?;
+
+    // The effect: the reason this device exists.
+    match &tx.effect {
+        Effect::Simulated { changes, gas_used } => {
+            Text::with_baseline(
+                "EFFECT (simulated on device)",
+                Point::new(MARGIN, y),
+                MonoTextStyle::new(&FONT_6X10, black()),
+                Baseline::Top,
+            )
+            .draw(d)?;
+            y += 13;
+            for c in changes.iter() {
+                y = row(d, y, c.subject, c.delta)?;
+            }
+            y += 2;
+            y = row(d, y, "Gas used", gas_used)?;
+        }
+        Effect::Reverts { reason } => {
+            y = field(d, y, "EFFECT", "REVERTS")?;
+            y = row(d, y, "Reason", reason)?;
+            y = row(d, y, "", "The fee is still charged.")?;
+        }
+        Effect::Unsimulated { why } => {
+            y = field(d, y, "EFFECT", "NOT KNOWN")?;
+            y = row(d, y, "Why", why)?;
+            y += 2;
+            // Said plainly rather than left for the user to infer from the
+            // absence of an effect block. Left-aligned: a right-aligned
+            // sentence reads as a value belonging to the row above it.
+            for line in ["Signing covers a transaction", "this device could not examine."] {
+                Text::with_baseline(
+                    line,
+                    Point::new(MARGIN, y),
+                    MonoTextStyle::new(&FONT_6X10, black()),
+                    Baseline::Top,
+                )
+                .draw(d)?;
+                y += 11;
+            }
+        }
+    }
+
+    // The signing account, after the effect rather than pinned to the bottom:
+    // pinning it left a band of empty screen in the middle, which reads as
+    // "nothing more to see" exactly where more might have been.
+    y = rule(d, y + 6)?;
+    Text::with_baseline(
+        "Signing as",
+        Point::new(MARGIN, y + 2),
+        MonoTextStyle::new(&FONT_6X10, black()),
+        Baseline::Top,
+    )
+    .draw(d)?;
+    let _ = address(d, y + 13, tx.from)?;
+
+    // The footer names the two buttons in the positions they physically have:
+    // left rejects, right approves (docs/hat-and-buttons.md).
+    band(d, HEIGHT as i32 - 16, 16, "L reject      hold R sign")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

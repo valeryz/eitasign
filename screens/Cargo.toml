@@ -1,0 +1,24 @@
+[package]
+name = "eita-screens"
+version = "0.1.0"
+edition = "2021"
+description = "What the signing device puts on its screen"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Deliberately NOT dependent on epd-3in7. Everything here is generic over an
+# embedded-graphics DrawTarget, so the same code draws into the panel's
+# framebuffer on the device and into an image file on a workstation. That is
+# what lets the layout be reviewed by looking at it before any hardware
+# arrives — and it keeps a second panel to a driver change, not a rewrite.
+[dependencies]
+embedded-graphics = "0.8"
+
+[features]
+default = []
+# The host-side render target and the `dump` binary that writes PGM files.
+std = []
+
+[[bin]]
+name = "dump"
+required-features = ["std"]

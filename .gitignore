@@ -6,3 +6,4 @@ build/
 *.uf2
 .DS_Store
 app/host/build/
+screens/target/
