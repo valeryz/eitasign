@@ -33,10 +33,10 @@ SECP_RV32_DEFS := -DENABLE_MODULE_RECOVERY=1 -DUSE_FORCE_WIDEMUL_INT64=1 \
 
 BUILD := build
 
-.PHONY: test sha512 bip32 sign wallet selftest rv32 all clean
+.PHONY: test sha512 bip32 sign wallet selftest txsign rv32 all clean
 all: test
 
-test: sha512 bip32 sign wallet selftest
+test: sha512 bip32 sign wallet selftest txsign
 
 ## SHA-512 and HMAC: FIPS 180-4 and RFC 4231 vectors, then every message
 ## length 0..256 against Python's hashlib (an independent implementation),
@@ -92,6 +92,19 @@ $(BUILD)/test_wallet_selftest: wallet_selftest.c wallet.c sign.c bip32.c sha512.
                                test_wallet_selftest.c | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ wallet_selftest.c wallet.c sign.c \
 	  bip32.c sha512.c test_wallet_selftest.c $(LEANC)/keccak.c $(SECP_A)
+
+## The packed wire format the host sends, against real mainnet transactions.
+## txsign.c puts a PARSER in front of an encoder the chain already validated,
+## and a parser is exactly where a field lands in the wrong slot and still
+## looks plausible — so the check is the same one: pack a real transaction,
+## assemble it with its real signature, hash it, and require the hash the
+## chain recorded.
+txsign: $(BUILD)/test_txsign
+	$(BUILD)/test_txsign
+
+$(BUILD)/test_txsign: txsign.c test_txsign.c txsign.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -I../host $(DEFS) -o $@ txsign.c test_txsign.c \
+	  ../host/wit_tx.c $(LEANC)/keccak.c
 
 ## ...and the same sources for the board, which is a different ABI (ILP32) and
 ## a different libsecp256k1 configuration. Compile-only: correctness is the
