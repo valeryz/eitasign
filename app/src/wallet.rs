@@ -316,3 +316,19 @@ pub fn device_seed() -> Result<Seed, SeedError> {
 /// Whether this build signs with the development key. Drives the on-screen
 /// warning, so the screen cannot disagree with the build.
 pub const DEV_KEY: bool = cfg!(feature = "dev-seed");
+
+/// A derivation path as `m/44'/60'/0'/0`, for logs that have to be compared
+/// against a host's idea of the same path.
+pub fn format_path(path: &[u32]) -> String {
+    let mut s = String::from("m");
+    for &i in path {
+        s.push('/');
+        let hardened = i & HARDENED != 0;
+        let n = i & !HARDENED;
+        s.push_str(&n.to_string());
+        if hardened {
+            s.push('\'');
+        }
+    }
+    s
+}

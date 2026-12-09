@@ -90,8 +90,11 @@ fn path_slice<'a>(path: *const u32, n: u32) -> &'a [u32] {
 
 extern "C" fn hook_address(ctx: *mut c_void, out: *mut u8, path: *const u32, n: u32) -> i32 {
     let c = unsafe { &mut *(ctx as *mut Ctx) };
-    match wallet::address(c.seed.as_slice(), path_slice(path, n)) {
+    let p = path_slice(path, n);
+    match wallet::address(c.seed.as_slice(), p) {
         Ok(a) => {
+            log::info!("ledger: address for {} -> {}",
+                       wallet::format_path(p), wallet::format_address(&a));
             unsafe { core::ptr::copy_nonoverlapping(a.as_ptr(), out, 20) };
             0
         }
@@ -119,8 +122,22 @@ extern "C" fn hook_pubkey(ctx: *mut c_void, out: *mut u8, path: *const u32, n: u
 extern "C" fn hook_pubkey_chain(ctx: *mut c_void, out_pub: *mut u8, out_chain: *mut u8,
                                path: *const u32, n: u32) -> i32 {
     let c = unsafe { &mut *(ctx as *mut Ctx) };
-    match wallet::pubkey_chain(c.seed.as_slice(), path_slice(path, n)) {
+    let p = path_slice(path, n);
+    match wallet::pubkey_chain(c.seed.as_slice(), p) {
         Ok((pk, chain)) => {
+            // Log the path and the address AT that path, so what the device
+            // answered can be compared with what the host then displays. A
+            // host deriving different addresses from this is either using a
+            // different path or showing a cached answer from an earlier,
+            // broken reply — and those look identical from the outside.
+            if let Ok(addr) = wallet::address(c.seed.as_slice(), p) {
+                log::info!(
+                    "ledger: xpub for {} -> {} chain={:02x}{:02x}{:02x}{:02x}..",
+                    wallet::format_path(p),
+                    wallet::format_address(&addr),
+                    chain[0], chain[1], chain[2], chain[3]
+                );
+            }
             unsafe {
                 core::ptr::copy_nonoverlapping(pk.as_ptr(), out_pub, 65);
                 core::ptr::copy_nonoverlapping(chain.as_ptr(), out_chain, 32);
