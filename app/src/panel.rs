@@ -50,6 +50,8 @@ pub struct Panel {
     frame: Framebuffer,
     /// Whether the panel has been shown a full refresh since power-on.
     primed: bool,
+    /// Partial refreshes since the last full one.
+    partials: u32,
 }
 
 impl Panel {
@@ -84,6 +86,7 @@ impl Panel {
             write_driver(ptr::addr_of_mut!((*at).driver), spi, dc, rst, busy);
             write_frame(ptr::addr_of_mut!((*at).frame));
             ptr::addr_of_mut!((*at).primed).write(false);
+            ptr::addr_of_mut!((*at).partials).write(0);
             Ok(panel.assume_init())
         }
     }
@@ -101,7 +104,16 @@ impl Panel {
         self.show(full);
     }
 
+    /// Partial refreshes before one is forced to be full.
+    ///
+    /// Ghosting accumulates over a run of partials, and the driver settles
+    /// the DC drive they owe only on a full refresh. Waveshare say the same:
+    /// refresh fully after several partials. Eight keeps a confirmation legible
+    /// without making every other screen cost two seconds.
+    const PARTIALS_PER_FULL: u32 = 8;
+
     fn show(&mut self, full: bool) {
+        let full = full || self.partials >= Self::PARTIALS_PER_FULL;
         let started = Instant::now();
         let result = if full {
             self.driver.full(&self.frame)
@@ -112,6 +124,7 @@ impl Panel {
         match result {
             Ok(()) => {
                 self.primed = true;
+                self.partials = if full { 0 } else { self.partials + 1 };
                 log::info!("panel: {} refresh in {ms} ms", if full { "full" } else { "partial" });
             }
             Err(e) => log::error!("panel: refresh failed after {ms} ms: {}", Failure(e)),

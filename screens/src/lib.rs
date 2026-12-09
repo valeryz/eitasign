@@ -405,7 +405,9 @@ where
         y = label_line(d, y, line)?;
     }
 
-    // No button legend: there is nothing to press here, and offering one
-    // would invite a press that does nothing.
+    // The way back. Without it the device is a dead end after one decision:
+    // the screen reports what happened and then answers nothing, which on a
+    // bench means reaching for the power.
+    band(d, HEIGHT as i32 - 16, 16, "L review again")?;
     Ok(())
 }

@@ -211,38 +211,54 @@ fn show_first_screen(account: Option<String>) {
         },
     };
 
-    panel.show_confirm(&tx, wallet::DEV_KEY);
-    log::info!("panel: confirmation shown; waiting for a button");
-
-    // The rails stay on while we wait: the outcome screen is a partial
-    // refresh (~237 ms with them on, ~320 ms without), and the wait is
-    // bounded below by a human.
-    let decision = match buttons::start() {
-        Ok(rx) => rx.recv().ok(),
+    let rx = match buttons::start() {
+        Ok(rx) => rx,
         Err(e) => {
             log::error!("{e}");
-            None
+            // Still show the transaction: a device with no buttons can at
+            // least be read. It just cannot be answered.
+            panel.show_confirm(&tx, wallet::DEV_KEY);
+            panel.rest();
+            return;
         }
     };
 
-    match decision {
-        Some(buttons::Decision::Approved) => {
-            // Nothing is actually signed: the engine is not wired to a host,
-            // so there is no transaction. Saying "SIGNED" here would be the
-            // one lie this device must never tell — and saying "REJECTED",
-            // which an earlier `bool` made it say, is just as wrong.
-            panel.show_outcome(
+    // A bench loop: review, decide, see the outcome, press L to review again.
+    // Without the loop the device answers one question and then ignores every
+    // button for ever, which on a bench means reaching for the power.
+    loop {
+        panel.show_confirm(&tx, wallet::DEV_KEY);
+        log::info!("panel: waiting for a decision");
+
+        // The rails stay on across the wait: the outcome screen is a partial
+        // refresh, and the wait is bounded below by a human.
+        let decision = match rx.recv() {
+            Ok(d) => d,
+            Err(_) => {
+                log::error!("buttons: the polling thread stopped");
+                break;
+            }
+        };
+
+        match decision {
+            buttons::Decision::Approved => panel.show_outcome(
                 eita_screens::Outcome::ApprovedNothingToSign,
                 "No transaction has arrived\nfrom a host yet, so there was\nnothing to sign.",
-            );
-        }
-        Some(buttons::Decision::Rejected) => {
-            panel.show_outcome(
+            ),
+            buttons::Decision::Rejected => panel.show_outcome(
                 eita_screens::Outcome::Rejected,
                 "You rejected this transaction.",
-            );
+            ),
         }
-        None => log::error!("panel: no button input available"),
+
+        // Wait for the way back. Any decision does it: the outcome screen
+        // offers "L review again", and a hold on R should not strand someone
+        // who reached for the wrong button.
+        log::info!("panel: press a button to review again");
+        if rx.recv().is_err() {
+            log::error!("buttons: the polling thread stopped");
+            break;
+        }
     }
 
     // Do not leave the panel's high-voltage rails on.
