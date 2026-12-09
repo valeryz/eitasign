@@ -133,7 +133,28 @@ fn build_wallet(engine: &PathBuf, c: &PathBuf, lean_c: &PathBuf) {
         .file(secp.join("src/precomputed_ecmult_gen.c"));
     b.compile("eitawallet");
 
-    for f in ["sha512.c", "bip32.c", "sign.c", "wallet.c", "wallet_selftest.c", "wallet.h"] {
-        println!("cargo:rerun-if-changed={}", wallet.join(f).display());
+    // Every C source and header this library compiles, so an edit to any of
+    // them rebuilds it.
+    //
+    // This was a hand-written list of the `wallet/` files only, and edits to
+    // `ledger/ethapp.c` therefore did not rebuild anything: the device kept
+    // answering a host with a stale object file, and the fix looked like it
+    // had failed. A list that has to be extended whenever a file is added is
+    // a list that will be wrong again, so the directories are walked.
+    for dir in ["wallet", "ledger", "host"] {
+        let d = PathBuf::from(dir);
+        let entries = match std::fs::read_dir(&d) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("c") | Some("h") => {
+                    println!("cargo:rerun-if-changed={}", path.display());
+                }
+                _ => {}
+            }
+        }
     }
 }
