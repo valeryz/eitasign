@@ -29,6 +29,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* The BOLOS dashboard class. A host asks the dashboard which application is
+   running before it will talk to one, and treats a refusal as "the device is
+   locked, or the wrong app is open" — which is the prompt a user then sees. */
+#define ETHAPP_CLA_DASHBOARD    0xb0
+#define ETHAPP_INS_APP_VERSION  0x01
+
 #define ETHAPP_CLA              0xe0
 #define ETHAPP_INS_GET_ADDRESS  0x02
 #define ETHAPP_INS_SIGN_TX      0x04

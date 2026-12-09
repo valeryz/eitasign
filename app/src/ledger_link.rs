@@ -60,6 +60,18 @@ extern "C" {
 
 const APDU_DONE: i32 = 1;
 
+/// Called from ethapp.c for any APDU it does not answer.
+///
+/// Instrumentation rather than decoration: Ledger's own sources for the
+/// dashboard probe are not reachable, so what a host actually asks during
+/// connection is established by watching it rather than by reading about it.
+/// An unanswered probe shows up here instead of as an unexplained prompt on
+/// the host's screen.
+#[no_mangle]
+pub extern "C" fn ethapp_log_unhandled(cla: u8, ins: u8, p1: u8, p2: u8) {
+    log::warn!("ledger: unhandled APDU cla={cla:#04x} ins={ins:#04x} p1={p1:#04x} p2={p2:#04x}");
+}
+
 /// Everything the hooks need. Lives for the whole session; the raw pointer
 /// handed to C points at this and nothing else.
 struct Ctx {
@@ -211,6 +223,14 @@ pub fn serve(seed: wallet::Seed, panel: Box<Panel>,
                 log::warn!("ledger: malformed report (status {st}), waiting for a fresh APDU");
             }
             continue;
+        }
+
+        if reasm.have >= 4 {
+            let a = &reasm.buf[..reasm.have as usize];
+            log::info!(
+                "ledger: APDU cla={:#04x} ins={:#04x} p1={:#04x} p2={:#04x} len={}",
+                a[0], a[1], a[2], a[3], reasm.have
+            );
         }
 
         let mut out_len: usize = 0;

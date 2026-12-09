@@ -4,6 +4,11 @@
 
 void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
 
+/* Supplied by the firmware: records an APDU this file does not answer, so an
+   unknown host probe shows up in the device log instead of as an unexplained
+   refusal on the host's screen. */
+void ethapp_log_unhandled(uint8_t cla, uint8_t ins, uint8_t p1, uint8_t p2);
+
 void ethapp_session_init(EthSession *s) {
     memset(s, 0, sizeof *s);
 }
@@ -104,6 +109,35 @@ uint64_t eth_v_for_tx(uint8_t recid, uint64_t chain_id, uint8_t type) {
 }
 
 /* ---- the commands ------------------------------------------------------ */
+
+/* "Which app is running?" — the dashboard probe.
+ *
+ * UNVERIFIED LAYOUT. Ledger's own sources for this are not reachable (the
+ * file that implements it 404s at every URL tried), so the response below is
+ * the conventional one: a format byte, then the application name and version
+ * as length-prefixed ASCII, then a length-prefixed flags field.
+ *
+ * It is marked rather than asserted because getting it wrong is not subtle:
+ * the host either accepts the device or keeps asking the user to unlock it.
+ * `ethapp_handle` logs every APDU it does not recognise, so if this is wrong
+ * the device's own log says what was actually asked.
+ */
+static int cmd_app_version(uint8_t *out, size_t out_cap, size_t *out_len) {
+    static const char NAME[] = "Ethereum";
+    static const char VERSION[] = "1.10.4";
+    uint8_t body[1 + 1 + sizeof NAME + 1 + sizeof VERSION + 1 + 1];
+    size_t n = 0;
+    body[n++] = 1;                                   /* format */
+    body[n++] = (uint8_t)(sizeof NAME - 1);
+    memcpy(body + n, NAME, sizeof NAME - 1);
+    n += sizeof NAME - 1;
+    body[n++] = (uint8_t)(sizeof VERSION - 1);
+    memcpy(body + n, VERSION, sizeof VERSION - 1);
+    n += sizeof VERSION - 1;
+    body[n++] = 1;                                   /* flags length */
+    body[n++] = 0;                                   /* flags */
+    return reply(out, out_cap, out_len, body, n, SW_OK);
+}
 
 static int cmd_get_config(uint8_t *out, size_t out_cap, size_t *out_len) {
     /* flags, then major.minor.patch as three decimal bytes.
@@ -233,8 +267,17 @@ int ethapp_handle(EthSession *s, const EthHooks *h,
     if (len >= 5 && lc != dlen)
         return status_only(out, out_cap, out_len, SW_WRONG_LENGTH);
 
-    if (cla != ETHAPP_CLA)
+    if (cla == ETHAPP_CLA_DASHBOARD) {
+        if (ins == ETHAPP_INS_APP_VERSION)
+            return cmd_app_version(out, out_cap, out_len);
+        ethapp_log_unhandled(cla, ins, p1, apdu[3]);
+        return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
+    }
+
+    if (cla != ETHAPP_CLA) {
+        ethapp_log_unhandled(cla, ins, p1, apdu[3]);
         return status_only(out, out_cap, out_len, SW_CLA_UNSUPPORTED);
+    }
 
     switch (ins) {
     case ETHAPP_INS_GET_CONFIG:
@@ -244,6 +287,7 @@ int ethapp_handle(EthSession *s, const EthHooks *h,
     case ETHAPP_INS_SIGN_TX:
         return cmd_sign_tx(s, h, p1, data, dlen, out, out_cap, out_len);
     default:
+        ethapp_log_unhandled(cla, ins, p1, apdu[3]);
         /* SIGN_PERSONAL_MESSAGE (0x08) is deliberately not here yet: signing
            a message this device cannot render is blind signing with extra
            steps. 0x6d00 is what the client reads as "older app", and it
