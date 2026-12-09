@@ -18,6 +18,19 @@ log = "0.4"
 log-server = { package = "xous-api-log", version = "=0.1.69" }
 xous-ipc = "=0.10.10"
 
+# What goes on the screen. Panel-independent: it draws into any
+# embedded-graphics DrawTarget, which is what lets the same code be reviewed
+# as a PNG on a workstation.
+eita-screens = { path = "../screens" }
+embedded-graphics = "0.8"
+embedded-hal = "1.0"
+
+# The Waveshare 3.7" panel (SSD1677). By git revision rather than vendored,
+# as agreed — it is someone else's crate and it should stay theirs.
+epd-3in7 = { git = "https://github.com/micovi/dabao-epaper.git", rev = "583a77778e0e90724a93513a33d4154b5402b391" }
+# Its endpoint/poll durations.
+fugit = "0.3.6"
+
 [features]
 # A FIXED, PUBLIC seed so the signing path can be exercised on hardware before
 # the keystore's device-bound seed is wired up. Never for anything holding
@@ -43,6 +56,16 @@ keystore-api = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5
 # The keystore client connects through the name server.
 xous-names = { package = "xous-api-names", version = "0.9.71" }
 
+# The Baochip HAL, for SPIM2 and the IOX GPIOs the panel hangs off. Not
+# published, so by git revision — the SAME revision as the board's kernel,
+# because these talk to the HAL service running inside it.
+bao1x-api = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5397e1b488c081566cef2c0e597e05426f67c1c3", features = ["std"] }
+bao1x-hal = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5397e1b488c081566cef2c0e597e05426f67c1c3", features = ["std", "board-dabao"] }
+bao1x-hal-service = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5397e1b488c081566cef2c0e597e05426f67c1c3" }
+# bao1x-hal's `std` build needs utralib's `std` (AtomicCsr), which xous-core's
+# workspace switches on through another crate; here it has to be explicit.
+utralib = { version = "0.1.27", default-features = false, features = ["bao1x", "std"] }
+
 [build-dependencies]
 cc = "1"
 
@@ -58,5 +81,15 @@ panic = "abort"
 # getrandom patch the build fails with "target is not supported", because
 # upstream getrandom has no xous backend.
 [patch.crates-io.getrandom]
+git = "https://github.com/betrusted-io/xous-core.git"
+rev = "5397e1b488c081566cef2c0e597e05426f67c1c3"
+
+# ...and the same reason the getrandom patch is here: xous-core patches
+# utralib and svd2utra to its own tree, the crates.io 0.1.27 lags behind it,
+# and patches do not carry through a git dependency.
+[patch.crates-io.utralib]
+git = "https://github.com/betrusted-io/xous-core.git"
+rev = "5397e1b488c081566cef2c0e597e05426f67c1c3"
+[patch.crates-io.svd2utra]
 git = "https://github.com/betrusted-io/xous-core.git"
 rev = "5397e1b488c081566cef2c0e597e05426f67c1c3"

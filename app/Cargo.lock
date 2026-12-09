@@ -69,6 +69,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
+name = "az"
+version = "1.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b7e4c2464d97fe331d41de9d5db0def0a96f4d823b8b32a2efd503578988973"
+
+[[package]]
 name = "bao1x-api"
 version = "0.1.0"
 source = "git+https://github.com/betrusted-io/xous-core.git?rev=5397e1b488c081566cef2c0e597e05426f67c1c3#5397e1b488c081566cef2c0e597e05426f67c1c3"
@@ -79,8 +85,97 @@ dependencies = [
  "num-derive",
  "num-traits",
  "num_enum",
+ "rkyv",
  "xous",
+ "xous-api-names",
+ "xous-ipc",
 ]
+
+[[package]]
+name = "bao1x-hal"
+version = "0.1.0"
+source = "git+https://github.com/betrusted-io/xous-core.git?rev=5397e1b488c081566cef2c0e597e05426f67c1c3#5397e1b488c081566cef2c0e597e05426f67c1c3"
+dependencies = [
+ "arbitrary-int",
+ "bao1x-api",
+ "bitbybit",
+ "bitfield",
+ "bitflags",
+ "bytemuck",
+ "either",
+ "log",
+ "num-derive",
+ "num-traits",
+ "rand_chacha",
+ "rkyv",
+ "usb-device",
+ "utralib",
+ "xous",
+ "xous-api-names",
+ "xous-api-ticktimer",
+ "xous-ipc",
+ "xous-riscv",
+]
+
+[[package]]
+name = "bao1x-hal-service"
+version = "0.1.0"
+source = "git+https://github.com/betrusted-io/xous-core.git?rev=5397e1b488c081566cef2c0e597e05426f67c1c3#5397e1b488c081566cef2c0e597e05426f67c1c3"
+dependencies = [
+ "arbitrary-int",
+ "bao1x-api",
+ "bao1x-hal",
+ "bio-lib",
+ "bitbybit",
+ "bitfield",
+ "bytemuck",
+ "flatipc",
+ "flatipc-derive",
+ "log",
+ "num-derive",
+ "num-traits",
+ "rand",
+ "rand_chacha",
+ "rand_core",
+ "rkyv",
+ "utralib",
+ "xous",
+ "xous-api-log",
+ "xous-api-names",
+ "xous-api-susres",
+ "xous-api-ticktimer",
+ "xous-ipc",
+]
+
+[[package]]
+name = "bare-metal"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a3caf393d93b2d453e80638d0674597020cef3382ada454faacd43d1a55a735a"
+dependencies = [
+ "rustc_version",
+]
+
+[[package]]
+name = "bio-lib"
+version = "0.1.0"
+source = "git+https://github.com/betrusted-io/xous-core.git?rev=5397e1b488c081566cef2c0e597e05426f67c1c3#5397e1b488c081566cef2c0e597e05426f67c1c3"
+dependencies = [
+ "arbitrary-int",
+ "bao1x-api",
+ "bao1x-hal",
+ "bitbybit",
+ "log",
+ "utralib",
+ "xous",
+ "xous-api-ticktimer",
+]
+
+[[package]]
+name = "bit_field"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ed8765909f9009617974ab6b7d332625b320b33c326b1e9321382ef1999b5d56"
 
 [[package]]
 name = "bitbybit"
@@ -93,6 +188,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "bitfield"
+version = "0.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46afbd2983a5d5a7bd740ccb198caf5b82f45c40c09c0eed36052d91cb92e719"
 
 [[package]]
 name = "bitflags"
@@ -223,17 +324,77 @@ dependencies = [
 ]
 
 [[package]]
+name = "eita-screens"
+version = "0.1.0"
+dependencies = [
+ "embedded-graphics",
+]
+
+[[package]]
 name = "eita-selftest"
 version = "0.1.0"
 dependencies = [
+ "bao1x-api",
+ "bao1x-hal",
+ "bao1x-hal-service",
  "cc",
+ "eita-screens",
+ "embedded-graphics",
+ "embedded-hal",
+ "epd-3in7",
+ "fugit",
  "keystore",
  "keystore-api",
  "log",
+ "utralib",
  "xous",
  "xous-api-log",
  "xous-api-names",
  "xous-ipc",
+]
+
+[[package]]
+name = "either"
+version = "1.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "embedded-graphics"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e8da660bb0c829b34a56a965490597f82a55e767b91f9543be80ce8ccb416fe"
+dependencies = [
+ "az",
+ "byteorder",
+ "embedded-graphics-core",
+ "float-cmp",
+ "micromath",
+]
+
+[[package]]
+name = "embedded-graphics-core"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95743bef3ff70fcba3930246c4e6872882bbea0dcc6da2ca860112e0cd4bd09f"
+dependencies = [
+ "az",
+ "byteorder",
+]
+
+[[package]]
+name = "embedded-hal"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "361a90feb7004eca4019fb28352a9465666b24f840f5c3cddf0ff13920590b89"
+
+[[package]]
+name = "epd-3in7"
+version = "0.1.0"
+source = "git+https://github.com/micovi/dabao-epaper.git?rev=583a77778e0e90724a93513a33d4154b5402b391#583a77778e0e90724a93513a33d4154b5402b391"
+dependencies = [
+ "embedded-graphics-core",
+ "embedded-hal",
 ]
 
 [[package]]
@@ -268,6 +429,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "float-cmp"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
+dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "fugit"
+version = "0.3.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e639847d312d9a82d2e75b0edcc1e934efcc64e6cb7aa94f0b1fbec0bc231d6"
+dependencies = [
+ "gcd",
+]
+
+[[package]]
 name = "futures-core"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -290,6 +469,12 @@ dependencies = [
  "pin-project-lite",
  "slab",
 ]
+
+[[package]]
+name = "gcd"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d758ba1b47b00caf47f24925c0074ecb20d6dfcffe7f6d53395c0465674841a"
 
 [[package]]
 name = "generic-array"
@@ -474,6 +659,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
+name = "micromath"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b8215034f6bc076597465737e237afa33ca92c0f16c76647268a6953a4b7fcf"
+
+[[package]]
 name = "munge"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -601,6 +792,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.28.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce5e73202a820a31f8a0ee32ada5e21029c81fd9e3ebf668a40832e4219d9d1"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -713,10 +913,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustc_version"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "138e3e0acb6c9fb258b19b67cb8abd63c00679d2851805ea151465464fe9030a"
+dependencies = [
+ "semver",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "semver"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7eb9ef2c18661902cc47e535f9bc51b78acd254da71d375c2f6720d9a40403"
+dependencies = [
+ "semver-parser",
+]
+
+[[package]]
+name = "semver-parser"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "388a1df253eca08550bef6c72392cfe7c30914bf41df5269b68cbd6ff8f570a3"
 
 [[package]]
 name = "serde"
@@ -790,6 +1014,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
+name = "svd2utra"
+version = "0.1.25"
+source = "git+https://github.com/betrusted-io/xous-core.git?rev=5397e1b488c081566cef2c0e597e05426f67c1c3#5397e1b488c081566cef2c0e597e05426f67c1c3"
+dependencies = [
+ "quick-xml",
+]
+
+[[package]]
 name = "syn"
 version = "1.0.109"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -848,6 +1080,22 @@ checksum = "fc1de2c688dc15305988b563c3854064043356019f97a4b46276fe734c4f07ea"
 dependencies = [
  "crypto-common",
  "subtle",
+]
+
+[[package]]
+name = "usb-device"
+version = "0.2.8"
+source = "git+https://github.com/betrusted-io/usb-device.git?branch=main#7ab6ba8120f3d7b6e0904a7ef33e27e192617fe9"
+dependencies = [
+ "log",
+]
+
+[[package]]
+name = "utralib"
+version = "0.1.27"
+source = "git+https://github.com/betrusted-io/xous-core.git?rev=5397e1b488c081566cef2c0e597e05426f67c1c3#5397e1b488c081566cef2c0e597e05426f67c1c3"
+dependencies = [
+ "svd2utra",
 ]
 
 [[package]]
@@ -954,6 +1202,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "xous-api-susres"
+version = "0.9.68"
+source = "git+https://github.com/betrusted-io/xous-core.git?rev=5397e1b488c081566cef2c0e597e05426f67c1c3#5397e1b488c081566cef2c0e597e05426f67c1c3"
+dependencies = [
+ "log",
+ "num-derive",
+ "num-traits",
+ "rkyv",
+ "utralib",
+ "xous",
+ "xous-api-log",
+ "xous-api-names",
+ "xous-ipc",
+]
+
+[[package]]
 name = "xous-api-ticktimer"
 version = "0.9.70"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -979,6 +1243,16 @@ dependencies = [
  "bitflags",
  "rkyv",
  "xous",
+]
+
+[[package]]
+name = "xous-riscv"
+version = "0.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63ec51bd5669f944bc375cc2c8ba93e28d7e697d13605a3454c331ea5f0b461a"
+dependencies = [
+ "bare-metal",
+ "bit_field",
 ]
 
 [[package]]

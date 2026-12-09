@@ -9,6 +9,8 @@
 //! The app supplies the six symbols the engine leaves undefined: the five
 //! runtime hooks (c/rv32/README.md) and the gas-overflow trap.
 
+mod hal;
+mod panel;
 mod wallet;
 
 use core::ffi::c_char;
@@ -143,7 +145,8 @@ fn main() {
     }
 
     run_wallet_selftest();
-    report_account();
+    let account = report_account();
+    show_first_screen(account);
 
     // leave the result visible rather than exiting into the launcher
     loop {
@@ -177,8 +180,44 @@ fn run_wallet_selftest() {
     }
 }
 
+/// Put a confirmation on the panel.
+///
+/// A fixed transaction for now: the engine is not yet wired to the APDU
+/// layer's `confirm_tx` hook, so this proves the panel, the renderer and the
+/// wiring rather than a real simulation. The screen says `NOT SIMULATED` for
+/// exactly that reason — the one thing this must not do is look like a
+/// confirmation it has not earned.
+fn show_first_screen(account: Option<String>) {
+    let mut panel = match panel::Panel::boxed() {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("panel: not available: {e}");
+            return;
+        }
+    };
+
+    let from = account.unwrap_or_else(|| "0x (no account)".into());
+    let tx = eita_screens::TxSummary {
+        from: &from,
+        to: Some("0x3535353535353535353535353535353535353535"),
+        to_label: None,
+        value: "1.5 ETH",
+        network: "Ethereum (1)",
+        max_fee: "0.00042 ETH",
+        call: None,
+        effect: eita_screens::Effect::Unsimulated {
+            why: "engine not yet wired to the host",
+        },
+    };
+
+    panel.show_confirm(&tx, wallet::DEV_KEY);
+    // Nothing else will update it, so do not leave the rails on.
+    panel.rest();
+    log::info!("panel: confirmation shown");
+}
+
 /// Derive and log this device's account, if it has a seed to derive from.
-fn report_account() {
+fn report_account() -> Option<String> {
     let seed = match wallet::device_seed() {
         Ok(s) => s,
         Err(e) => {
@@ -189,16 +228,20 @@ fn report_account() {
                  --features dev-seed to exercise signing with a public key.",
                 e
             );
-            return;
+            return None;
         }
     };
 
     match wallet::address(seed.as_slice(), &wallet::ETH_PATH) {
-        Ok(addr) => log::info!(
-            "eita: account m/44'/60'/0'/0/0 = {}",
-            wallet::format_address(&addr)
-        ),
-        Err(e) => log::error!("eita: address derivation failed: {:?}", e),
+        Ok(addr) => {
+            let text = wallet::format_address(&addr);
+            log::info!("eita: account m/44'/60'/0'/0/0 = {text}");
+            Some(text)
+        }
+        Err(e) => {
+            log::error!("eita: address derivation failed: {:?}", e);
+            None
+        }
     }
 }
 

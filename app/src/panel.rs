@@ -1,0 +1,158 @@
+//! The e-paper panel: the confirmation screen, on glass.
+//!
+//! Adapted from the bench app in micovi/dabao-epaper, which is where the
+//! driver and the shim come from. What is kept verbatim is the construction,
+//! because that part is not a style choice — see `boxed`.
+//!
+//! Refresh policy, from the driver's measurements:
+//!
+//! - `full` (~2 s) clears ghosting and pays back DC drive owed by preceding
+//!   partials. The panel must see one before anything else: the driver's idea
+//!   of what is on the glass starts as all-white.
+//! - `partial` (~237 ms with the rails already on) is what paging through a
+//!   transaction uses — fast enough that a button press feels answered.
+//! - The rails must not stay on. `power_off` once updates stop.
+
+use core::convert::Infallible;
+use core::ptr;
+use std::fmt;
+use std::time::Instant;
+
+use eita_screens::{draw_confirm, TxSummary};
+use epd_3in7::{Epd3in7, Framebuffer};
+
+use crate::hal::{self, Delay, Spim2, BUSY, DC, GPIO_PORT, RST};
+
+/// Waveshare's own rate. The controller tolerates up to 20 MHz, but their FAQ
+/// blames a fast clock for image offset, and 4 MHz is what has been measured
+/// working on this board.
+pub const SPI_HZ: u32 = 4_000_000;
+
+type Driver = Epd3in7<Spim2, hal::Output, hal::Output, hal::Input, Delay>;
+type Error = epd_3in7::Error<hal::SpiError, Infallible>;
+
+struct Failure(Error);
+
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            epd_3in7::Error::BusyTimeout => f.write_str(
+                "BUSY stayed high for 10 s - check the BUSY wire (PB5), that the HAT has \
+                 3V3 on pin 36, and that its BS switch is set to 0 (4-line SPI)",
+            ),
+            other => write!(f, "{other:?}"),
+        }
+    }
+}
+
+pub struct Panel {
+    driver: Driver,
+    frame: Framebuffer,
+    /// Whether the panel has been shown a full refresh since power-on.
+    primed: bool,
+}
+
+impl Panel {
+    /// Set up SPI and the three pins, and build the panel in a heap block.
+    ///
+    /// Field by field through a `MaybeUninit` box, with `#[inline(never)]`
+    /// writers, because the frame buffer (33,600 bytes) and the driver's two
+    /// images (16,800 each) are 66 KiB together. A Xous main thread's stack
+    /// is 128 KiB and **an overflow is silent — the process dies before it
+    /// prints anything**. Built by value and then boxed, a size-optimised
+    /// build was measured carrying these arrays two and a half times over, a
+    /// 164 KiB frame. This is not premature: it is the documented way this
+    /// panel kills a process on this board.
+    pub fn boxed() -> Result<Box<Self>, String> {
+        let spi = Spim2::new(SPI_HZ)?;
+        log::info!("panel: spim2 PC0 clk / PC1 din / PC3 cs, sck_hz={}", spi.sck_hz);
+
+        let dc = hal::Output::new(GPIO_PORT, DC, true);
+        let rst = hal::Output::new(GPIO_PORT, RST, true);
+        // No pull. The pads offer pull-ups only and this panel's BUSY is
+        // active HIGH, so a pull-up would read "busy" forever on an unplugged
+        // wire rather than failing fast.
+        let busy = hal::Input::new(GPIO_PORT, BUSY, false);
+        log::info!("panel: dc PB3, rst PB4, busy PB5");
+
+        let mut panel = Box::<Panel>::new_uninit();
+        let at = panel.as_mut_ptr();
+        // SAFETY: `at` is the box's block, sized and aligned for a Panel.
+        // Each field is written exactly once, in place, and none is read
+        // before `assume_init`.
+        unsafe {
+            write_driver(ptr::addr_of_mut!((*at).driver), spi, dc, rst, busy);
+            write_frame(ptr::addr_of_mut!((*at).frame));
+            ptr::addr_of_mut!((*at).primed).write(false);
+            Ok(panel.assume_init())
+        }
+    }
+
+    /// Draw a confirmation and show it.
+    ///
+    /// The first screen after power-on takes a full refresh whether or not
+    /// one was asked for: until the panel has seen one, the driver's notion
+    /// of what is on the glass is all-white, and a partial refresh would
+    /// drive only the pixels it believes changed.
+    pub fn show_confirm(&mut self, tx: &TxSummary, dev_key: bool) {
+        // Infallible: the framebuffer's DrawTarget error is Infallible.
+        let _ = draw_confirm(&mut self.frame, tx, dev_key);
+        let full = !self.primed;
+        self.show(full);
+    }
+
+    fn show(&mut self, full: bool) {
+        let started = Instant::now();
+        let result = if full {
+            self.driver.full(&self.frame)
+        } else {
+            self.driver.partial_keep_power(&self.frame)
+        };
+        let ms = started.elapsed().as_millis();
+        match result {
+            Ok(()) => {
+                self.primed = true;
+                log::info!("panel: {} refresh in {ms} ms", if full { "full" } else { "partial" });
+            }
+            Err(e) => log::error!("panel: refresh failed after {ms} ms: {}", Failure(e)),
+        }
+    }
+
+    /// Turn the high-voltage rails off. Call once updates stop: leaving the
+    /// panel in a high-voltage state is what Waveshare warns can damage it.
+    pub fn rest(&mut self) {
+        if self.driver.is_powered() {
+            if let Err(e) = self.driver.power_off() {
+                log::error!("panel: power_off failed: {}", Failure(e));
+            }
+        }
+    }
+
+    /// Deep sleep. The next refresh wakes the panel with a reset and an init.
+    pub fn sleep(&mut self) {
+        if let Err(e) = self.driver.sleep() {
+            log::error!("panel: sleep failed: {}", Failure(e));
+        }
+        // After a sleep the controller has forgotten both RAMs, so the next
+        // screen needs a full refresh again.
+        self.primed = false;
+    }
+}
+
+#[inline(never)]
+unsafe fn write_driver(
+    at: *mut Driver,
+    spi: Spim2,
+    dc: hal::Output,
+    rst: hal::Output,
+    busy: hal::Input,
+) {
+    // SAFETY: the caller's.
+    unsafe { at.write(Epd3in7::new(spi, dc, rst, busy, Delay)) }
+}
+
+#[inline(never)]
+unsafe fn write_frame(at: *mut Framebuffer) {
+    // SAFETY: the caller's.
+    unsafe { at.write(Framebuffer::new()) }
+}
