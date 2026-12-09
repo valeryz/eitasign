@@ -332,3 +332,149 @@ pub fn format_path(path: &[u32]) -> String {
     }
     s
 }
+
+/* ---- reading a host's transaction ------------------------------------- */
+
+/// Mirrors `EitaTxView` in wallet/txsign.h.
+#[repr(C)]
+#[derive(Default)]
+pub struct TxView {
+    pub to: [u8; 20],
+    pub has_to: u8,
+    pub value: [u8; 32],
+    pub max_fee: [u8; 32],
+    pub max_priority_fee: [u8; 32],
+    pub chain_id: u64,
+    pub nonce: u64,
+    pub gas_limit: u64,
+    pub data_len: u32,
+    pub selector: [u8; 4],
+    pub has_selector: u8,
+}
+
+extern "C" {
+    fn eita_tx_decode(raw: *const u8, len: u32, view: *mut TxView) -> c_int;
+    fn eita_tx_decode_reason(st: c_int) -> *const core::ffi::c_char;
+}
+
+/// Decode a transaction a host sent, with the re-encode cross-check.
+///
+/// `Err` carries the reason, already in words fit for the screen. A failure
+/// here is not a decode that half-worked: nothing is displayed from a
+/// transaction whose reading could not be proved.
+pub fn decode_tx(raw: &[u8]) -> Result<TxView, &'static str> {
+    let mut v = TxView::default();
+    let rc = unsafe { eita_tx_decode(raw.as_ptr(), raw.len() as u32, &mut v) };
+    if rc == 0 {
+        return Ok(v);
+    }
+    let p = unsafe { eita_tx_decode_reason(rc) };
+    // The strings are static literals in the C.
+    let reason = unsafe { core::ffi::CStr::from_ptr(p) }
+        .to_str()
+        .unwrap_or("the transaction could not be read");
+    Err(reason)
+}
+
+/// A 32-byte big-endian wei amount as ether, EXACTLY.
+///
+/// Fixed-point over the raw bytes rather than floating point: a wei value
+/// does not fit an f64 without losing the low digits, and the low digits are
+/// the ones a person is checking.
+///
+/// `dp` should be 18 — the full precision. Truncating to a conventional six
+/// decimals understates what is being sent (0.000792762777683248 displays as
+/// 0.000792), and a signing device that shows less than the amount is a
+/// signing device that can be used to hide the difference. Trailing zeros are
+/// stripped, so ordinary values stay short: "1", "0.01", "0.1".
+pub fn format_ether(wei_be: &[u8; 32], dp: usize) -> String {
+    // Repeated division of the big-endian value by ten, collecting
+    // remainders: digits come out least-significant first, and the loop ends
+    // when the quotient is zero.
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = *wei_be;
+    loop {
+        let mut rem: u32 = 0;
+        for b in n.iter_mut() {
+            let cur = (rem << 8) | *b as u32;
+            *b = (cur / 10) as u8;
+            rem = cur % 10;
+        }
+        digits.push(rem as u8);
+        if n.iter().all(|&b| b == 0) {
+            break;
+        }
+    }
+    // Eighteen decimals in a wei value, so at least nineteen digits.
+    while digits.len() < 19 {
+        digits.push(0);
+    }
+
+    let int_part: String = digits[18..].iter().rev().map(|d| (b'0' + d) as char).collect();
+    let int_part = int_part.trim_start_matches('0');
+    let int_part = if int_part.is_empty() { "0" } else { int_part };
+
+    let mut frac: String = digits[..18].iter().rev().map(|d| (b'0' + d) as char).collect();
+    frac.truncate(dp);
+    while frac.ends_with('0') {
+        frac.pop();
+    }
+    if frac.is_empty() {
+        int_part.to_string()
+    } else {
+        format!("{int_part}.{frac}")
+    }
+}
+
+/// A 32-byte big-endian value times a u64, saturating. Used for the worst-case
+/// fee — the gas limit at the maximum fee per gas — which is the number a
+/// person needs, rather than the per-gas price they cannot multiply in their
+/// head.
+pub fn mul_u64(be: &[u8; 32], k: u64) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let mut carry: u128 = 0;
+    for i in (0..32).rev() {
+        let v = be[i] as u128 * k as u128 + carry;
+        out[i] = (v & 0xff) as u8;
+        carry = v >> 8;
+    }
+    if carry != 0 {
+        // Overflowed 256 bits: saturate rather than wrap, so an absurd fee
+        // reads as absurd instead of as a small number.
+        out = [0xff; 32];
+    }
+    out
+}
+
+/// A chain's name, for the screen. Unknown ids show the number, which is
+/// better than a name the device had to guess.
+pub fn chain_name(id: u64) -> String {
+    match id {
+        1 => "Ethereum (1)".into(),
+        10 => "OP Mainnet (10)".into(),
+        56 => "BNB Chain (56)".into(),
+        137 => "Polygon (137)".into(),
+        8453 => "Base (8453)".into(),
+        42161 => "Arbitrum One (42161)".into(),
+        11155111 => "Sepolia TESTNET (11155111)".into(),
+        other => format!("chain {other}"),
+    }
+}
+
+impl TxView {
+    /// The call's four-byte selector as text, or None for a plain transfer.
+    ///
+    /// Just the selector: the device does not know what function it names,
+    /// and printing a guessed signature would be inventing the one thing a
+    /// person most needs to be true.
+    pub fn selector_text(&self) -> Option<String> {
+        if self.has_selector == 0 {
+            return None;
+        }
+        Some(format!(
+            "0x{:02x}{:02x}{:02x}{:02x} ({} bytes)",
+            self.selector[0], self.selector[1], self.selector[2], self.selector[3],
+            self.data_len
+        ))
+    }
+}

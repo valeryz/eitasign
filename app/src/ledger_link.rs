@@ -77,6 +77,10 @@ pub extern "C" fn ethapp_log_unhandled(cla: u8, ins: u8, p1: u8, p2: u8) {
 /// handed to C points at this and nothing else.
 struct Ctx {
     seed: wallet::Seed,
+    /// The signing account, formatted once: the screen shows it on every
+    /// confirmation, and deriving it per request would be work inside the
+    /// window where the host is waiting.
+    account: String,
     panel: Box<Panel>,
     buttons: std::sync::mpsc::Receiver<buttons::Decision>,
     dev_key: bool,
@@ -217,20 +221,63 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
     let bytes = unsafe { core::slice::from_raw_parts(raw, len) };
     log::info!("ledger: host asks to sign {len} bytes");
 
-    // The transaction arrives as raw RLP, so what is displayed has to come
-    // from decoding it — and a decoder is exactly what this project avoided
-    // elsewhere. Until the decode-then-re-encode cross-check is in place,
-    // this says plainly that the fields were not read, rather than showing a
-    // confident summary it cannot justify.
-    let mut h = [0u8; 32];
-    unsafe { eita_keccak256(bytes.as_ptr(), bytes.len(), h.as_mut_ptr()) };
-    let mut hex = String::with_capacity(66);
-    hex.push_str("0x");
-    for b in h {
-        hex.push(core::char::from_digit((b >> 4) as u32, 16).unwrap());
-        hex.push(core::char::from_digit((b & 0xf) as u32, 16).unwrap());
+    // Decode, and only show fields whose reading was proved by re-encoding to
+    // the bytes that arrived. A decode that cannot be proved shows nothing
+    // from the transaction — the device says it could not read it and offers
+    // the hash instead, rather than a summary it cannot stand behind.
+    match wallet::decode_tx(bytes) {
+        Ok(view) => {
+            let to = if view.has_to != 0 {
+                wallet::format_address(&view.to)
+            } else {
+                String::from("NEW CONTRACT")
+            };
+            let value = format!("{} ETH", wallet::format_ether(&view.value, 18));
+            // The worst case the fee can cost: the gas limit at the max fee.
+            let max_fee = format!("{} ETH",
+                wallet::format_ether(&wallet::mul_u64(&view.max_fee, view.gas_limit), 18));
+            let network = wallet::chain_name(view.chain_id);
+            let call = view.selector_text();
+
+            log::info!(
+                "ledger: decoded chain={} nonce={} gas={} to={} value={}",
+                view.chain_id, view.nonce, view.gas_limit, to, value
+            );
+
+            let tx = eita_screens::TxSummary {
+                from: &c.account,
+                to: if view.has_to != 0 { Some(&to) } else { None },
+                to_label: None,
+                value: &value,
+                network: &network,
+                max_fee: &max_fee,
+                call: call.as_deref(),
+                // Still unsimulated: the fields are proved, what they DO is
+                // not. A transfer's fields are its whole meaning; a contract
+                // call's are not, which is what the witness layer is for.
+                effect: eita_screens::Effect::Unsimulated {
+                    why: if view.data_len == 0 {
+                        "a transfer: the fields are the whole transaction"
+                    } else {
+                        "contract call - the device cannot run it yet"
+                    },
+                },
+            };
+            c.panel.show_confirm(&tx, c.dev_key);
+        }
+        Err(reason) => {
+            log::warn!("ledger: could not read the transaction: {reason}");
+            let mut h = [0u8; 32];
+            unsafe { eita_keccak256(bytes.as_ptr(), bytes.len(), h.as_mut_ptr()) };
+            let mut hex = String::with_capacity(66);
+            hex.push_str("0x");
+            for b in h {
+                hex.push(core::char::from_digit((b >> 4) as u32, 16).unwrap());
+                hex.push(core::char::from_digit((b & 0xf) as u32, 16).unwrap());
+            }
+            c.panel.show_blind_tx(&hex, len, c.dev_key);
+        }
     }
-    c.panel.show_blind_tx(&hex, len, c.dev_key);
 
     let approved = matches!(c.buttons.recv(), Ok(buttons::Decision::Approved));
     log::info!("ledger: transaction {}", if approved { "approved" } else { "rejected" });
@@ -250,7 +297,10 @@ pub fn serve(seed: wallet::Seed, panel: Box<Panel>,
     let usb = usb_bao1x::UsbHid::new();
     log::info!("ledger: serving APDUs on the 64-byte HID pipe");
 
-    let mut ctx = Ctx { seed, panel, buttons, dev_key };
+    let account = wallet::address(seed.as_slice(), &wallet::ETH_PATH)
+        .map(|a| wallet::format_address(&a))
+        .unwrap_or_else(|_| String::from("0x (unknown)"));
+    let mut ctx = Ctx { seed, account, panel, buttons, dev_key };
     let hooks = EthHooks {
         address: hook_address,
         sign: hook_sign,
