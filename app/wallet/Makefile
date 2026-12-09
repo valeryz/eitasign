@@ -33,10 +33,10 @@ SECP_RV32_DEFS := -DENABLE_MODULE_RECOVERY=1 -DUSE_FORCE_WIDEMUL_INT64=1 \
 
 BUILD := build
 
-.PHONY: test sha512 bip32 sign wallet selftest txsign rv32 all clean
+.PHONY: test sha512 bip32 sign wallet selftest txsign txdecode rv32 all clean
 all: test
 
-test: sha512 bip32 sign wallet selftest txsign
+test: sha512 bip32 sign wallet selftest txsign txdecode
 
 ## SHA-512 and HMAC: FIPS 180-4 and RFC 4231 vectors, then every message
 ## length 0..256 against Python's hashlib (an independent implementation),
@@ -104,6 +104,18 @@ txsign: $(BUILD)/test_txsign
 
 $(BUILD)/test_txsign: txsign.c test_txsign.c txsign.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -I../host $(DEFS) -o $@ txsign.c test_txsign.c \
+	  ../host/wit_tx.c $(LEANC)/keccak.c
+
+## The decoder, and the proof that its reading is faithful. The mutation
+## sweep is the point: every bit of a valid payload is flipped, and each flip
+## must either be refused or produce a VISIBLY DIFFERENT transaction. A
+## corruption that decoded to the same screen would mean the device could show
+## one transaction while signing another.
+txdecode: $(BUILD)/test_txdecode
+	$(BUILD)/test_txdecode
+
+$(BUILD)/test_txdecode: txdecode.c test_txdecode.c txdecode.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -I../host $(DEFS) -o $@ txdecode.c test_txdecode.c \
 	  ../host/wit_tx.c $(LEANC)/keccak.c
 
 ## ...and the same sources for the board, which is a different ABI (ILP32) and
