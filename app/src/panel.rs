@@ -118,6 +118,13 @@ impl Panel {
         }
     }
 
+    /// Draw the outcome of a decision and show it with a partial refresh.
+    pub fn show_outcome(&mut self, approved: bool, detail: &str) {
+        let _ = eita_screens::draw_outcome(&mut self.frame, approved, detail);
+        let full = !self.primed;
+        self.show(full);
+    }
+
     /// Turn the high-voltage rails off. Call once updates stop: leaving the
     /// panel in a high-voltage state is what Waveshare warns can damage it.
     pub fn rest(&mut self) {

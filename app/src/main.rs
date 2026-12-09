@@ -9,6 +9,7 @@
 //! The app supplies the six symbols the engine leaves undefined: the five
 //! runtime hooks (c/rv32/README.md) and the gas-overflow trap.
 
+mod buttons;
 mod hal;
 mod panel;
 mod wallet;
@@ -211,9 +212,37 @@ fn show_first_screen(account: Option<String>) {
     };
 
     panel.show_confirm(&tx, wallet::DEV_KEY);
-    // Nothing else will update it, so do not leave the rails on.
+    log::info!("panel: confirmation shown; waiting for a button");
+
+    // The rails stay on while we wait: the outcome screen is a partial
+    // refresh (~237 ms with them on, ~320 ms without), and the wait is
+    // bounded below by a human.
+    let decision = match buttons::start() {
+        Ok(rx) => rx.recv().ok(),
+        Err(e) => {
+            log::error!("{e}");
+            None
+        }
+    };
+
+    match decision {
+        Some(buttons::Decision::Approved) => {
+            // Nothing is actually signed yet: the engine is not wired to a
+            // host, so there is no transaction to sign. Saying "SIGNED" here
+            // would be the one lie this device must never tell.
+            panel.show_outcome(
+                false,
+                "Approved, but nothing was signed:\nno transaction has been received\nfrom a host yet.",
+            );
+        }
+        Some(buttons::Decision::Rejected) => {
+            panel.show_outcome(false, "You rejected this transaction.");
+        }
+        None => log::error!("panel: no button input available"),
+    }
+
+    // Do not leave the panel's high-voltage rails on.
     panel.rest();
-    log::info!("panel: confirmation shown");
 }
 
 /// Derive and log this device's account, if it has a seed to derive from.

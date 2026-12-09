@@ -136,6 +136,21 @@ where
     Ok(y)
 }
 
+/// One left-aligned line of small text. Returns the y below it.
+fn label_line<D>(d: &mut D, y: i32, text: &str) -> Result<i32, D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    Text::with_baseline(
+        text,
+        Point::new(MARGIN, y),
+        MonoTextStyle::new(&FONT_6X10, black()),
+        Baseline::Top,
+    )
+    .draw(d)?;
+    Ok(y + 11)
+}
+
 fn rule<D>(d: &mut D, y: i32) -> Result<i32, D::Error>
 where
     D: DrawTarget<Color = Gray2>,
@@ -296,20 +311,17 @@ where
         }
         Effect::Unsimulated { why } => {
             y = field(d, y, "EFFECT", "NOT KNOWN")?;
-            y = row(d, y, "Why", why)?;
+            // The reason is a sentence, not a value: left-aligned under its
+            // own label. Through `row` it right-aligned to the screen edge,
+            // which on the panel reads as a column that lost its table.
+            y = label_line(d, y, "Why")?;
+            y = label_line(d, y, why)?;
             y += 2;
             // Said plainly rather than left for the user to infer from the
             // absence of an effect block. Left-aligned: a right-aligned
             // sentence reads as a value belonging to the row above it.
             for line in ["Signing covers a transaction", "this device could not examine."] {
-                Text::with_baseline(
-                    line,
-                    Point::new(MARGIN, y),
-                    MonoTextStyle::new(&FONT_6X10, black()),
-                    Baseline::Top,
-                )
-                .draw(d)?;
-                y += 11;
+                y = label_line(d, y, line)?;
             }
         }
     }
@@ -335,3 +347,34 @@ where
 
 #[cfg(test)]
 mod tests;
+
+/// The screen shown after a decision.
+///
+/// A confirmation device has to close the loop: the person pressed something
+/// and the screen must say what it did, or the only feedback is whether money
+/// moved. Deliberately plain and large — this is read at a glance, not
+/// studied.
+pub fn draw_outcome<D>(d: &mut D, approved: bool, detail: &str) -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    d.clear(white())?;
+    let mut y = band(d, 0, 18, if approved { "SIGNED" } else { "REJECTED" })?;
+    y += 8;
+
+    y = field(
+        d,
+        y,
+        if approved { "The device signed" } else { "Nothing was signed" },
+        if approved { "" } else { "" },
+    )?;
+    y += 4;
+
+    for line in detail.split('\n') {
+        y = label_line(d, y, line)?;
+    }
+
+    // No button legend: there is nothing to press here, and offering one
+    // would invite a press that does nothing.
+    Ok(())
+}
