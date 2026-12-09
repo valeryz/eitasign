@@ -175,10 +175,24 @@ extern "C" fn hook_sign(ctx: *mut c_void, out_r: *mut u8, out_s: *mut u8,
                 core::ptr::copy_nonoverlapping(sig.s.as_ptr(), out_s, 32);
                 *out_recid = sig.recid;
             }
+            // Say so on the panel. The signature is produced AFTER the person
+            // approved, so this is the first moment the device can honestly
+            // report that something was signed — and without it the screen
+            // sits on the request, leaving no way to tell a completed signing
+            // from one that silently failed.
+            log::info!("ledger: signed (recid {})", sig.recid);
+            c.panel.show_outcome(
+                eita_screens::Outcome::Signed,
+                "The host now has the signature\nand can broadcast it.",
+            );
             0
         }
         Err(e) => {
             log::error!("ledger: signing failed: {e:?}");
+            c.panel.show_outcome(
+                eita_screens::Outcome::Rejected,
+                "The device could not sign.\nNothing was returned to the host.",
+            );
             -1
         }
     }
@@ -220,6 +234,12 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
 
     let approved = matches!(c.buttons.recv(), Ok(buttons::Decision::Approved));
     log::info!("ledger: transaction {}", if approved { "approved" } else { "rejected" });
+    if !approved {
+        c.panel.show_outcome(
+            eita_screens::Outcome::Rejected,
+            "You rejected this transaction.\nThe host was told, and nothing\nwas signed.",
+        );
+    }
     approved as i32
 }
 
