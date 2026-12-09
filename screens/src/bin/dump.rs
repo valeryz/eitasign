@@ -20,6 +20,18 @@ fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/screens".into());
     std::fs::create_dir_all(&dir).expect("mkdir");
 
+    // The transfer this device actually signed on Sepolia, nonce 2.
+    write(&dir, "00-transfer-proved", &TxSummary {
+        from: "0x401df6a92be71fd51e3246774bf6d113cc808921",
+        to: Some("0xc4c5a64b8dcd62360aa5a44ab411793f175cc815"),
+        to_label: None,
+        value: "0.1 ETH",
+        network: "Sepolia TESTNET (11155111)",
+        max_fee: "0.00004725494235 ETH",
+        call: None,
+        effect: Effect::ValueTransfer,
+    }, false);
+
     // A plain transfer, simulated: the case the device is for.
     write(&dir, "01-transfer-simulated", &TxSummary {
         from: "0x250cd076687dbdb7b6b88e83af5a5d8eba850f6e",

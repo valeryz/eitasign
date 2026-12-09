@@ -252,15 +252,17 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                 network: &network,
                 max_fee: &max_fee,
                 call: call.as_deref(),
-                // Still unsimulated: the fields are proved, what they DO is
-                // not. A transfer's fields are its whole meaning; a contract
-                // call's are not, which is what the witness layer is for.
-                effect: eita_screens::Effect::Unsimulated {
-                    why: if view.data_len == 0 {
-                        "a transfer: the fields are the whole transaction"
-                    } else {
-                        "contract call - the device cannot run it yet"
-                    },
+                // A transfer's fields ARE its whole meaning — no code runs,
+                // so there is nothing an execution could add and nothing to
+                // warn about. A contract call is the opposite: the fields are
+                // proved but what they do is unknown, which is what the
+                // witness layer and the engine are for.
+                effect: if view.data_len == 0 {
+                    eita_screens::Effect::ValueTransfer
+                } else {
+                    eita_screens::Effect::Unsimulated {
+                        why: "a contract call, not a transfer",
+                    }
                 },
             };
             c.panel.show_confirm(&tx, c.dev_key);

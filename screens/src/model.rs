@@ -19,6 +19,16 @@ pub struct Change<'a> {
 
 /// What the engine concluded.
 pub enum Effect<'a> {
+    /// A plain value transfer, whose fields were decoded and PROVED by
+    /// re-encoding to the bytes the host sent.
+    ///
+    /// Its own case because for a transfer the fields are the entire
+    /// transaction: there is no code to run and nothing an execution could
+    /// add. Rendering this as "not simulated" would warn about a transaction
+    /// the device fully understands, and a device that cries wolf on the
+    /// cases it has got right teaches people to click through the cases it
+    /// has not.
+    ValueTransfer,
     /// The transaction was executed against a verified witness and this is
     /// what it does.
     Simulated {

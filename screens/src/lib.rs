@@ -211,7 +211,9 @@ pub fn warnings_for(tx: &TxSummary, dev_key: bool) -> [Option<Warning>; 4] {
     match tx.effect {
         Effect::Unsimulated { .. } => push(Warning::NotSimulated, &mut out, &mut n),
         Effect::Reverts { .. } => push(Warning::Reverts, &mut out, &mut n),
-        Effect::Simulated { .. } => {}
+        // A proved transfer and a simulated transaction both earn no warning:
+        // in each case the screen says what will happen.
+        Effect::Simulated { .. } | Effect::ValueTransfer => {}
     }
     if dev_key {
         push(Warning::DevKey, &mut out, &mut n);
@@ -304,6 +306,18 @@ where
             y += 2;
             y = row(d, y, "Gas used", gas_used)?;
         }
+        Effect::ValueTransfer => {
+            y = field(d, y, "EFFECT", "A TRANSFER")?;
+            y += 2;
+            for line in [
+                "The amount above moves to the",
+                "address above. Nothing else",
+                "happens: there is no contract",
+                "code to run.",
+            ] {
+                y = label_line(d, y, line)?;
+            }
+        }
         Effect::Reverts { reason } => {
             y = field(d, y, "EFFECT", "REVERTS")?;
             y = row(d, y, "Reason", reason)?;
@@ -320,7 +334,12 @@ where
             // Said plainly rather than left for the user to infer from the
             // absence of an effect block. Left-aligned: a right-aligned
             // sentence reads as a value belonging to the row above it.
-            for line in ["Signing covers a transaction", "this device could not examine."] {
+            // Short enough to fit: 280 px at six pixels per character is 45
+            // columns, and the first version of this ran off the right edge
+            // of the panel where nobody could read the end of it.
+            for line in ["The fields above were read and",
+                         "checked, but what this call DOES",
+                         "is not known to the device."] {
                 y = label_line(d, y, line)?;
             }
         }
