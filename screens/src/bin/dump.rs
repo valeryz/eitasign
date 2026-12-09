@@ -6,11 +6,19 @@
 //! warning band that does not stand out, an address that wraps mid-digit —
 //! are obvious in an image and invisible in an assertion.
 
-use eita_screens::{host::Canvas, model::*, draw_confirm, HEIGHT, WIDTH};
+use eita_screens::{host::Canvas, model::*, draw_confirm, draw_safe_tx, HEIGHT, WIDTH};
 
 fn write(dir: &str, name: &str, tx: &TxSummary, dev_key: bool) {
     let mut c = Canvas::new(WIDTH, HEIGHT);
     draw_confirm(&mut c, tx, dev_key).unwrap();
+    let path = format!("{dir}/{name}.pgm");
+    std::fs::write(&path, c.to_pgm()).expect("write pgm");
+    println!("{path}  ({} px inked)", c.inked());
+}
+
+fn write_safe(dir: &str, name: &str, tx: &SafeTxSummary, dev_key: bool) {
+    let mut c = Canvas::new(WIDTH, HEIGHT);
+    draw_safe_tx(&mut c, tx, dev_key).unwrap();
     let path = format!("{dir}/{name}.pgm");
     std::fs::write(&path, c.to_pgm()).expect("write pgm");
     println!("{path}  ({} px inked)", c.inked());
@@ -31,6 +39,38 @@ fn main() {
         call: None,
         effect: Effect::ValueTransfer,
     }, false);
+
+    // A Safe transaction, simulated: the case this whole project is for.
+    write_safe(&dir, "10-safe-simulated", &SafeTxSummary {
+        safe: "0x1c2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c",
+        from: "0x401df6a92be71fd51e3246774bf6d113cc808921",
+        to: "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        value: "0 ETH",
+        call: Some("0xa9059cbb (68 bytes)"),
+        delegate: false,
+        network: "Ethereum (1)",
+        nonce: "42",
+        effect: Effect::Simulated {
+            changes: &[
+                Change { subject: "Safe USDC", delta: "-250.00" },
+                Change { subject: "0x7a25..1d0f", delta: "+250.00" },
+            ],
+            gas_used: "51000",
+        },
+    }, false);
+
+    // The same, as a delegatecall and unsimulated: the dangerous shape.
+    write_safe(&dir, "11-safe-delegatecall", &SafeTxSummary {
+        safe: "0x1c2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c",
+        from: "0x401df6a92be71fd51e3246774bf6d113cc808921",
+        to: "0x40a2accbd92bca938b02010e17a5b8929b49130d",
+        value: "0 ETH",
+        call: Some("0x8d80ff0a (612 bytes)"),
+        delegate: true,
+        network: "Ethereum (1)",
+        nonce: "43",
+        effect: Effect::Unsimulated { why: "no witness for this transaction" },
+    }, true);
 
     // A plain transfer, simulated: the case the device is for.
     write(&dir, "01-transfer-simulated", &TxSummary {

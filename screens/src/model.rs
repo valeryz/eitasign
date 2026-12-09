@@ -89,3 +89,27 @@ impl Warning {
         }
     }
 }
+
+/// A Safe transaction, as its EIP-712 struct carries it.
+///
+/// Signing one is **not** sending a transaction, and the screen has to say so.
+/// The signature is one of several the Safe requires; somebody else submits
+/// it, possibly days later, and by then nobody re-reads what was approved.
+/// That delay is exactly why this screen matters more than a transfer's.
+pub struct SafeTxSummary<'a> {
+    /// The Safe itself — the EIP-712 verifying contract.
+    pub safe: &'a str,
+    /// The account signing this approval.
+    pub from: &'a str,
+    /// Where the Safe will send.
+    pub to: &'a str,
+    /// Pre-formatted with its unit.
+    pub value: &'a str,
+    /// The call's selector and length, or None for a plain transfer.
+    pub call: Option<&'a str>,
+    /// True for DELEGATECALL.
+    pub delegate: bool,
+    pub network: &'a str,
+    pub nonce: &'a str,
+    pub effect: Effect<'a>,
+}

@@ -39,7 +39,7 @@ use embedded_graphics::{
 };
 
 pub mod model;
-pub use model::{Change, Effect, TxSummary, Warning};
+pub use model::{Change, Effect, SafeTxSummary, TxSummary, Warning};
 
 #[cfg(feature = "std")]
 pub mod host;
@@ -174,27 +174,49 @@ where
 /// Derived here rather than passed in, so no caller can choose a flattering
 /// headline for a transaction that does something else.
 pub fn headline<'a>(tx: &'a TxSummary<'a>) -> (&'a str, &'a str, &'a str) {
-    if let Effect::Simulated { changes, .. } = &tx.effect {
+    headline_from(&tx.effect, tx.value, "You send", "Send")
+}
+
+/// The headline for any screen with an effect and a declared value.
+///
+/// Shared, because this was written once for transactions and then NOT used
+/// by the Safe screen, which promptly headlined "The Safe sends 0 ETH" over a
+/// transfer of 250 USDC — the exact bug it exists to prevent, reintroduced by
+/// writing a second screen. One function, both callers.
+/// `verb_effect` labels a headline taken from the simulated effect — what is
+/// actually parted with. `verb_declared` labels the fallback, the value field
+/// the host declared. They differ on purpose: "You send 250 USDC" is a
+/// statement about the outcome, "Send 0 ETH" about the request.
+pub fn headline_from<'a>(effect: &'a Effect<'a>, value: &'a str,
+                         verb_effect: &'a str, verb_declared: &'a str)
+    -> (&'a str, &'a str, &'a str) {
+    if let Effect::Simulated { changes, .. } = effect {
         for c in changes.iter() {
             // "yours" and outgoing: what the person is parting with.
-            let mine = c.subject.starts_with("your");
+            // "your …" on a transaction screen, "Safe …" on a Safe one:
+            // both name the account the value leaves.
+            let mine = c.subject.starts_with("your") || c.subject.starts_with("Safe");
             let out = c.delta.starts_with('-');
             // Skip a pure fee line: it is shown as Max fee already, and
             // headlining the fee would bury the transfer underneath it.
-            let fee_only = c.subject.eq_ignore_ascii_case("your ETH")
+            let fee_only = (c.subject.eq_ignore_ascii_case("your ETH")
+                    || c.subject.eq_ignore_ascii_case("safe ETH"))
                 && changes.len() > 1
-                && !tx.value.starts_with('0');
+                && !value.starts_with('0');
             if mine && out && !fee_only {
                 // The unit lives in the subject ("your USDC"); carried
                 // separately and drawn after the number, because building
                 // "-250.00 USDC" would need an allocator this does not have.
-                let unit = c.subject.strip_prefix("your ").unwrap_or("");
-                return ("You send", c.delta, unit);
+                let unit = c.subject
+                    .strip_prefix("your ")
+                    .or_else(|| c.subject.strip_prefix("Safe "))
+                    .unwrap_or("");
+                return (verb_effect, c.delta, unit);
             }
         }
     }
     // The fallback already carries its unit: "1.5 ETH".
-    ("Send", tx.value, "")
+    (verb_declared, value, "")
 }
 
 /// Which warnings a summary earns. Derived from the content rather than passed
@@ -536,4 +558,122 @@ fn usize_str(mut v: usize, buf: &mut [u8; 24]) -> &str {
         v /= 10;
     }
     core::str::from_utf8(&buf[i..]).unwrap_or("?")
+}
+
+/// A Safe transaction, from its EIP-712 struct.
+///
+/// Two things this says that a transaction screen does not, both because a
+/// Safe signature is an authorisation rather than a send:
+///
+/// * it names the SAFE as the sender, since the Safe's address is what the
+///   recipient will see and what the value leaves — not the signer's;
+/// * it says the signature is an approval that someone else will submit,
+///   because the gap between approving and executing is where a Safe
+///   signature stops being re-read.
+pub fn draw_safe_tx<D>(d: &mut D, tx: &SafeTxSummary, dev_key: bool) -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    d.clear(white())?;
+    let mut y = band(d, 0, 18, "SAFE TRANSACTION")?;
+
+    // DELEGATECALL gets a band of its own, above everything, whatever the
+    // effect block says. It makes the Safe run another contract's code AS
+    // ITSELF: the consequences are not bounded by what the target appears to
+    // do, and a simulation of today's code says nothing about the code that
+    // will be there when this is finally executed.
+    if tx.delegate {
+        y = band(d, y, 16, "DELEGATECALL - RUNS AS THE SAFE")?;
+    }
+    for w in warnings_for_effect(&tx.effect, dev_key).iter().flatten() {
+        y = band(d, y, 16, w.text())?;
+    }
+    y += 4;
+
+    let (hl_label, hl_value, hl_unit) =
+        headline_from(&tx.effect, tx.value, "The Safe sends", "The Safe sends");
+    let after = field(d, y, hl_label, hl_value)?;
+    if !hl_unit.is_empty() {
+        let x = MARGIN + (hl_value.len() as i32 + 1) * 9;
+        Text::with_baseline(hl_unit, Point::new(x, y + 11),
+                            MonoTextStyle::new(&FONT_9X15_BOLD, black()), Baseline::Top)
+            .draw(d)?;
+    }
+    y = after;
+    y += 2;
+    // The declared value stays visible when the headline came from the
+    // effect: a transaction that says 0 ETH while moving tokens is telling
+    // you something, and hiding the field would hide it.
+    if hl_value != tx.value {
+        y = row(d, y, "Value field", tx.value)?;
+        y += 2;
+    }
+
+    y = label_line(d, y, "To")?;
+    y = address_block(d, y, tx.to)?;
+    y += 2;
+
+    if let Some(call) = tx.call {
+        y = row(d, y, "Call", call)?;
+    }
+    y = row(d, y, "Network", tx.network)?;
+    y = row(d, y, "Safe nonce", tx.nonce)?;
+    y = rule(d, y + 2)?;
+
+    match &tx.effect {
+        Effect::Simulated { changes, gas_used } => {
+            y = label_line(d, y, "EFFECT (simulated on device)")?;
+            y += 2;
+            for c in changes.iter() {
+                y = row(d, y, c.subject, c.delta)?;
+            }
+            y += 2;
+            y = row(d, y, "Gas used", gas_used)?;
+        }
+        Effect::ValueTransfer => {
+            y = field(d, y, "EFFECT", "A TRANSFER")?;
+            y += 2;
+            y = label_line(d, y, "The Safe sends the amount above.")?;
+            y = label_line(d, y, "No contract code runs.")?;
+        }
+        Effect::Reverts { reason } => {
+            y = field(d, y, "EFFECT", "REVERTS")?;
+            y = row(d, y, "Reason", reason)?;
+        }
+        Effect::Unsimulated { why } => {
+            y = field(d, y, "EFFECT", "NOT KNOWN")?;
+            y = label_line(d, y, "Why")?;
+            y = label_line(d, y, why)?;
+        }
+    }
+
+    y = rule(d, y + 4)?;
+    // The Safe, not the signer, is what the recipient sees and what the money
+    // leaves. Naming only the signer would describe the wrong account.
+    y = label_line(d, y, "From the Safe")?;
+    y = address_block(d, y, tx.safe)?;
+    y += 4;
+    y = label_line(d, y, "You are APPROVING, not sending.")?;
+    y = label_line(d, y, "Another owner submits this later.")?;
+    y += 4;
+    y = label_line(d, y, "Approving as")?;
+    let _ = address_block(d, y, tx.from)?;
+
+    band(d, HEIGHT as i32 - 16, 16, "L reject    hold R approve")?;
+    Ok(())
+}
+
+/// The warnings an effect earns, without needing a whole TxSummary.
+fn warnings_for_effect(effect: &Effect, dev_key: bool) -> [Option<Warning>; 4] {
+    let mut out = [None; 4];
+    let mut n = 0;
+    match effect {
+        Effect::Unsimulated { .. } => { out[n] = Some(Warning::NotSimulated); n += 1; }
+        Effect::Reverts { .. } => { out[n] = Some(Warning::Reverts); n += 1; }
+        Effect::Simulated { .. } | Effect::ValueTransfer => {}
+    }
+    if dev_key && n < out.len() {
+        out[n] = Some(Warning::DevKey);
+    }
+    out
 }
