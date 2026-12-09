@@ -33,10 +33,10 @@ SECP_RV32_DEFS := -DENABLE_MODULE_RECOVERY=1 -DUSE_FORCE_WIDEMUL_INT64=1 \
 
 BUILD := build
 
-.PHONY: test sha512 bip32 sign wallet selftest txsign txdecode rv32 all clean
+.PHONY: test sha512 bip32 sign wallet selftest txsign txdecode eip712 rv32 all clean
 all: test
 
-test: sha512 bip32 sign wallet selftest txsign txdecode
+test: sha512 bip32 sign wallet selftest txsign txdecode eip712
 
 ## SHA-512 and HMAC: FIPS 180-4 and RFC 4231 vectors, then every message
 ## length 0..256 against Python's hashlib (an independent implementation),
@@ -117,6 +117,16 @@ txdecode: $(BUILD)/test_txdecode
 $(BUILD)/test_txdecode: txdecode.c test_txdecode.c txdecode.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -I../host $(DEFS) -o $@ txdecode.c test_txdecode.c \
 	  ../host/wit_tx.c $(LEANC)/keccak.c
+
+## EIP-712, against Safe's own published type hashes. The type STRINGS are
+## what can be wrong here, and wrongly in a way nothing else catches: a
+## misplaced space or a reordered field gives a valid hash that no Safe will
+## accept, and the device would sign it cheerfully.
+eip712: $(BUILD)/test_eip712
+	$(BUILD)/test_eip712
+
+$(BUILD)/test_eip712: eip712.c test_eip712.c eip712.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ eip712.c test_eip712.c $(LEANC)/keccak.c
 
 ## ...and the same sources for the board, which is a different ABI (ILP32) and
 ## a different libsecp256k1 configuration. Compile-only: correctness is the
