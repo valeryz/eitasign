@@ -67,6 +67,40 @@ WalletStatus wallet_pubkey(uint8_t out[65],
     return with_key(seed, seed_len, path, path_len, do_pubkey, out);
 }
 
+WalletStatus wallet_pubkey_chain(uint8_t out_pub[65], uint8_t out_chain[32],
+                                 const uint8_t *seed, uint32_t seed_len,
+                                 const uint32_t *path, uint32_t path_len) {
+    memset(out_pub, 0, 65);
+    memset(out_chain, 0, 32);
+    if (path_len > WALLET_MAX_PATH) return WALLET_E_PATH;
+
+    /* Not through `with_key`: that hands over the private key alone, and the
+       chain code lives beside it in the derived node. The wipe discipline is
+       the same — the node is cleared on every path out. */
+    Bip32Key root, leaf;
+    WalletStatus st = WALLET_OK;
+
+    if (bip32_master(&root, seed, seed_len) != BIP32_OK) {
+        wipe(&root, sizeof root);
+        return WALLET_E_SEED;
+    }
+    if (bip32_derive(&leaf, &root, path, path_len) != BIP32_OK) {
+        st = WALLET_E_DERIVE;
+    } else if (bip32_pubkey_uncompressed(out_pub, leaf.key) != BIP32_OK) {
+        st = WALLET_E_DERIVE;
+    } else {
+        memcpy(out_chain, leaf.chain, 32);
+    }
+
+    wipe(&root, sizeof root);
+    wipe(&leaf, sizeof leaf);
+    if (st != WALLET_OK) {
+        memset(out_pub, 0, 65);
+        memset(out_chain, 0, 32);
+    }
+    return st;
+}
+
 struct SignCtx {
     const uint8_t *hash;
     EthSig sig;

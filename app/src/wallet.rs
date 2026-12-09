@@ -48,6 +48,15 @@ extern "C" {
         path_len: u32,
     ) -> c_int;
 
+    fn wallet_pubkey_chain(
+        out_pub: *mut u8,
+        out_chain: *mut u8,
+        seed: *const u8,
+        seed_len: u32,
+        path: *const u32,
+        path_len: u32,
+    ) -> c_int;
+
     fn wallet_sign(
         out_r: *mut u8,
         out_s: *mut u8,
@@ -131,6 +140,32 @@ pub fn pubkey(seed: &[u8], path: &[u32]) -> Result<[u8; 65], WalletError> {
     };
     status(rc)?;
     Ok(out)
+}
+
+/// The public key and chain code at `path` — an extended public key.
+///
+/// A host uses the pair to derive this account's addresses itself. That is a
+/// linkability cost (one request lets it correlate every address of the
+/// account) but not a key-compromise one: a chain code with a PUBLIC key
+/// yields only child public keys.
+pub fn pubkey_chain(seed: &[u8], path: &[u32]) -> Result<([u8; 65], [u8; 32]), WalletError> {
+    if path.len() > MAX_PATH {
+        return Err(WalletError::Path);
+    }
+    let mut pk = [0u8; 65];
+    let mut chain = [0u8; 32];
+    let rc = unsafe {
+        wallet_pubkey_chain(
+            pk.as_mut_ptr(),
+            chain.as_mut_ptr(),
+            seed.as_ptr(),
+            seed.len() as u32,
+            path.as_ptr(),
+            path.len() as u32,
+        )
+    };
+    status(rc)?;
+    Ok((pk, chain))
 }
 
 /// Sign a 32-byte hash with the key at `path`.

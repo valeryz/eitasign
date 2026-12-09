@@ -22,6 +22,7 @@ struct EthHooks {
     address: extern "C" fn(*mut c_void, *mut u8, *const u32, u32) -> i32,
     sign: extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut u8, *const u32, u32, *const u8) -> i32,
     pubkey: extern "C" fn(*mut c_void, *mut u8, *const u32, u32) -> i32,
+    pubkey_chain: extern "C" fn(*mut c_void, *mut u8, *mut u8, *const u32, u32) -> i32,
     confirm_address: extern "C" fn(*mut c_void, *const u8) -> i32,
     confirm_tx: extern "C" fn(*mut c_void, *const u8, usize, *const u32, u32) -> i32,
     ctx: *mut c_void,
@@ -115,6 +116,24 @@ extern "C" fn hook_pubkey(ctx: *mut c_void, out: *mut u8, path: *const u32, n: u
     }
 }
 
+extern "C" fn hook_pubkey_chain(ctx: *mut c_void, out_pub: *mut u8, out_chain: *mut u8,
+                               path: *const u32, n: u32) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    match wallet::pubkey_chain(c.seed.as_slice(), path_slice(path, n)) {
+        Ok((pk, chain)) => {
+            unsafe {
+                core::ptr::copy_nonoverlapping(pk.as_ptr(), out_pub, 65);
+                core::ptr::copy_nonoverlapping(chain.as_ptr(), out_chain, 32);
+            }
+            0
+        }
+        Err(e) => {
+            log::error!("ledger: extended pubkey failed: {e:?}");
+            -1
+        }
+    }
+}
+
 extern "C" fn hook_sign(ctx: *mut c_void, out_r: *mut u8, out_s: *mut u8,
                         out_recid: *mut u8, path: *const u32, n: u32,
                         hash: *const u8) -> i32 {
@@ -189,6 +208,7 @@ pub fn serve(seed: wallet::Seed, panel: Box<Panel>,
         address: hook_address,
         sign: hook_sign,
         pubkey: hook_pubkey,
+        pubkey_chain: hook_pubkey_chain,
         confirm_address: hook_confirm_address,
         confirm_tx: hook_confirm_tx,
         ctx: &mut ctx as *mut Ctx as *mut c_void,

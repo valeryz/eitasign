@@ -149,7 +149,7 @@ static int cmd_get_config(uint8_t *out, size_t out_cap, size_t *out_len) {
     return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
 }
 
-static int cmd_get_address(const EthHooks *h, uint8_t p1,
+static int cmd_get_address(const EthHooks *h, uint8_t p1, uint8_t p2,
                            const uint8_t *data, size_t dlen,
                            uint8_t *out, size_t out_cap, size_t *out_len) {
     uint32_t path[ETHAPP_MAX_PATH];
@@ -158,10 +158,25 @@ static int cmd_get_address(const EthHooks *h, uint8_t p1,
     if (parse_path(data, dlen, path, &n, &used) != 0)
         return status_only(out, out_cap, out_len, SW_WRONG_DATA);
 
+    /* P2=1 asks for the chain code as well. A host needs it to derive the
+       account's addresses itself — it is how MetaMask enumerates accounts,
+       and it asks for the ACCOUNT-level node (four path components) rather
+       than a single address. Refusing it, as this did at first, leaves the
+       host reading 32 bytes that are not there. */
+    const int want_chain = (p2 == 0x01);
     uint8_t pub[65];
+    uint8_t chain[32];
     uint8_t addr[20];
-    if (h->pubkey(h->ctx, pub, path, n) != 0 ||
-        h->address(h->ctx, addr, path, n) != 0)
+    memset(chain, 0, sizeof chain);
+
+    if (want_chain) {
+        if (!h->pubkey_chain ||
+            h->pubkey_chain(h->ctx, pub, chain, path, n) != 0)
+            return status_only(out, out_cap, out_len, SW_DEVICE_FAILURE);
+    } else if (h->pubkey(h->ctx, pub, path, n) != 0) {
+        return status_only(out, out_cap, out_len, SW_DEVICE_FAILURE);
+    }
+    if (h->address(h->ctx, addr, path, n) != 0)
         return status_only(out, out_cap, out_len, SW_DEVICE_FAILURE);
 
     /* P1=0x01 means the host wants the human to see it before it is used. */
@@ -169,16 +184,19 @@ static int cmd_get_address(const EthHooks *h, uint8_t p1,
         !h->confirm_address(h->ctx, addr))
         return status_only(out, out_cap, out_len, SW_DENIED);
 
-    /* 1 + 65 + 1 + 40, and a chaincode would follow if P2 asked for one.
-       P2=0x01 is NOT supported: returning a chain code would let the host
-       derive every child public key of this account for itself, and nothing
-       in this flow needs it. Refused rather than answered with zeros. */
-    uint8_t body[1 + 65 + 1 + 40];
-    body[0] = 65;
-    memcpy(body + 1, pub, 65);
-    body[66] = 40;
-    hex_ascii((char *)body + 67, addr, 20);
-    return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
+    uint8_t body[1 + 65 + 1 + 40 + 32];
+    size_t n_body = 0;
+    body[n_body++] = 65;
+    memcpy(body + n_body, pub, 65);
+    n_body += 65;
+    body[n_body++] = 40;
+    hex_ascii((char *)body + n_body, addr, 20);
+    n_body += 40;
+    if (want_chain) {
+        memcpy(body + n_body, chain, 32);
+        n_body += 32;
+    }
+    return reply(out, out_cap, out_len, body, n_body, SW_OK);
 }
 
 static int cmd_sign_tx(EthSession *s, const EthHooks *h, uint8_t p1,
@@ -283,7 +301,7 @@ int ethapp_handle(EthSession *s, const EthHooks *h,
     case ETHAPP_INS_GET_CONFIG:
         return cmd_get_config(out, out_cap, out_len);
     case ETHAPP_INS_GET_ADDRESS:
-        return cmd_get_address(h, p1, data, dlen, out, out_cap, out_len);
+        return cmd_get_address(h, p1, apdu[3], data, dlen, out, out_cap, out_len);
     case ETHAPP_INS_SIGN_TX:
         return cmd_sign_tx(s, h, p1, data, dlen, out, out_cap, out_len);
     default:

@@ -72,6 +72,9 @@ typedef struct {
                 const uint32_t *path, uint32_t n, const uint8_t hash[32]);
     /* The uncompressed public key (65 bytes) at `path`. Return 0 on success. */
     int (*pubkey)(void *ctx, uint8_t out[65], const uint32_t *path, uint32_t n);
+    /* The public key and the chain code, for P2=1. Return 0 on success. */
+    int (*pubkey_chain)(void *ctx, uint8_t out_pub[65], uint8_t out_chain[32],
+                        const uint32_t *path, uint32_t n);
 
     /* Ask the user to approve showing this address. Return non-zero to
        approve. Called only when the host sets P1=0x01, which is what MetaMask

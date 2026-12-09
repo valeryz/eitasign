@@ -43,6 +43,21 @@ WalletStatus wallet_pubkey(uint8_t out[65],
                            const uint8_t *seed, uint32_t seed_len,
                            const uint32_t *path, uint32_t path_len);
 
+/* The public key AND the chain code at `path`.
+ *
+ * A host asks for this to build an extended public key: with the two it can
+ * derive every CHILD PUBLIC key — every address of the account — without
+ * asking the device again. That is how a wallet enumerates accounts, and
+ * MetaMask requires it (GET_PUBLIC_ADDRESS with P2=1).
+ *
+ * The privacy cost is real and worth naming: a host holding the chain code
+ * can link all of this account's addresses, now and in future, from one
+ * request. It cannot derive a PRIVATE key — that is the whole point of the
+ * split — so this is a linkability cost, not a key-compromise one. */
+WalletStatus wallet_pubkey_chain(uint8_t out_pub[65], uint8_t out_chain[32],
+                                 const uint8_t *seed, uint32_t seed_len,
+                                 const uint32_t *path, uint32_t path_len);
+
 /* Sign `hash` with the key at `path`. `out_recid` receives the recovery id;
    the caller turns that into `v` — EIP-155 for legacy transactions, the bare
    y-parity for EIP-2718 typed ones. */
