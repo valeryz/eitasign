@@ -91,25 +91,35 @@ impl Panel {
         }
     }
 
-    /// Draw a confirmation and show it.
+    /// Draw a confirmation and show it, with a FULL refresh.
     ///
-    /// The first screen after power-on takes a full refresh whether or not
-    /// one was asked for: until the panel has seen one, the driver's notion
-    /// of what is on the glass is all-white, and a partial refresh would
-    /// drive only the pixels it believes changed.
+    /// Every whole-screen change is full, at ~2.2 s, and that is a safety
+    /// decision rather than a quality one.
+    ///
+    /// A partial refresh uses the DU waveform, which drives only the pixels
+    /// the controller believes changed and does not fully reset them. Over a
+    /// whole-screen change it leaves the previous screen legible underneath
+    /// the new one — observed on this panel, with an entire prior
+    /// confirmation readable beneath the outcome screen. On a signing device
+    /// that is not cosmetic: two transactions overlaid means a person can
+    /// read the wrong one and approve it. A screen that shows a transaction
+    /// MUST show only that transaction.
+    ///
+    /// Partial refreshes are kept for incremental updates inside one screen
+    /// — a hold indicator, a spinner — where no stale text can be exposed.
     pub fn show_confirm(&mut self, tx: &TxSummary, dev_key: bool) {
         // Infallible: the framebuffer's DrawTarget error is Infallible.
         let _ = draw_confirm(&mut self.frame, tx, dev_key);
-        let full = !self.primed;
-        self.show(full);
+        self.show(true);
     }
 
     /// Partial refreshes before one is forced to be full.
     ///
-    /// Ghosting accumulates over a run of partials, and the driver settles
-    /// the DC drive they owe only on a full refresh. Waveshare say the same:
-    /// refresh fully after several partials. Eight keeps a confirmation legible
-    /// without making every other screen cost two seconds.
+    /// A backstop for the incremental updates that may use `show(false)`
+    /// later. Whole-screen changes do not rely on it — they are always full
+    /// (see `show_confirm`), because a count-based policy still permits up to
+    /// eight screens' worth of stale text to show through, and on a signing
+    /// device one is too many.
     const PARTIALS_PER_FULL: u32 = 8;
 
     fn show(&mut self, full: bool) {
@@ -131,11 +141,13 @@ impl Panel {
         }
     }
 
-    /// Draw the outcome of a decision and show it with a partial refresh.
+    /// Draw the outcome of a decision and show it.
     pub fn show_outcome(&mut self, outcome: eita_screens::Outcome, detail: &str) {
         let _ = eita_screens::draw_outcome(&mut self.frame, outcome, detail);
-        let full = !self.primed;
-        self.show(full);
+        // Full, for the reason given on `show_confirm`: this screen replaces
+        // a transaction, and the transaction must not remain readable under
+        // the report of what was done with it.
+        self.show(true);
     }
 
     /// Turn the high-voltage rails off. Call once updates stop: leaving the
