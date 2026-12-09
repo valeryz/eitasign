@@ -12,6 +12,16 @@
 
 void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
 
+/* Supplied by the firmware on the device; a stub here that records the last
+   refusal, so the tests can assert WHICH command was turned away rather than
+   only that something was. */
+static uint8_t last_cla, last_ins;
+static int unhandled_calls;
+void ethapp_log_unhandled(uint8_t cla, uint8_t ins, uint8_t p1, uint8_t p2) {
+    (void)p1; (void)p2;
+    last_cla = cla; last_ins = ins; unhandled_calls++;
+}
+
 static int fails = 0;
 #define CHECK(cond, ...) do { if (!(cond)) { \
     printf("  FAIL "); printf(__VA_ARGS__); printf("\n"); fails++; } } while (0)
@@ -69,12 +79,23 @@ static int s_confirm_tx(void *ctx, const uint8_t *raw, size_t len,
     return st->approve_tx;
 }
 
+static int s_pubkey_chain(void *ctx, uint8_t out_pub[65], uint8_t out_chain[32],
+                          const uint32_t *path, uint32_t n) {
+    (void)ctx; (void)path;
+    memset(out_pub, 0xab, 65);
+    out_pub[0] = 0x04;
+    out_pub[64] = (uint8_t)n;
+    memset(out_chain, 0xcd, 32);
+    return 0;
+}
+
 static void hooks_init(EthHooks *h, struct Stub *st) {
     memset(st, 0, sizeof *st);
     st->approve_address = 1;
     st->approve_tx = 1;
     h->address = s_address;
     h->pubkey = s_pubkey;
+    h->pubkey_chain = s_pubkey_chain;
     h->sign = s_sign;
     h->confirm_address = s_confirm_address;
     h->confirm_tx = s_confirm_tx;
@@ -121,9 +142,21 @@ int main(void) {
         CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
         CHECK(olen == 6, "4 body bytes + status, got %zu", olen);
         CHECK(sw_of(out, olen) == SW_OK, "0x9000, got 0x%04x", sw_of(out, olen));
-        CHECK((out[0] & 0x01) == 0,
-              "arbitraryDataEnabled must be CLEAR — this device does not blind sign");
-        printf("  ok   version %u.%u.%u, blind signing not advertised\n",
+        /* arbitraryDataEnabled is SET, and that is the accurate answer while
+           the device still signs transactions whose fields it has not
+           decoded. An earlier version of this test asserted the opposite,
+           on the reasoning that the device "does not blind sign" — which
+           described an intention rather than the device. Reporting it clear
+           left MetaMask telling the user to enable a setting this device does
+           not have, with no way forward. The screen is the consent surface;
+           this bit only says which requests the host may send. */
+        CHECK((out[0] & 0x01) == 1,
+              "arbitraryDataEnabled must be SET while the device blind signs");
+        /* The version must be a plausible modern one: a host uses it to pick
+           a code path, and 1.0.0 is older than any shipped Ethereum app. */
+        CHECK(out[1] == 1 && out[2] == 10,
+              "version should be 1.10.x, got %u.%u.%u", out[1], out[2], out[3]);
+        printf("  ok   version %u.%u.%u, blind signing advertised\n",
                out[1], out[2], out[3]);
     }
 
@@ -249,9 +282,14 @@ int main(void) {
     {
         hooks_init(&h, &st); ethapp_session_init(&sess);
         size_t n = build(apdu, ETHAPP_INS_GET_CONFIG, 0, NULL, 0);
-        apdu[0] = 0xb0;
+        /* 0xa0, not 0xb0: 0xb0 was this test's example of "a class we do not
+           serve" until the dashboard probe made it one we do. A constant
+           chosen because it meant nothing is a constant that can start
+           meaning something. */
+        apdu[0] = 0xa0;
         ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
-        CHECK(sw_of(out, olen) == SW_CLA_UNSUPPORTED, "wrong CLA -> 0x6e00");
+        CHECK(sw_of(out, olen) == SW_CLA_UNSUPPORTED, "wrong CLA -> 0x6e00, got 0x%04x",
+              sw_of(out, olen));
 
         n = build(apdu, 0x42, 0, NULL, 0);
         ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
@@ -273,6 +311,52 @@ int main(void) {
         ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
         CHECK(sw_of(out, olen) == SW_WRONG_LENGTH, "a 3-byte APDU -> 0x6700");
         printf("  ok   CLA, INS, lying Lc and a short APDU all refused\n");
+    }
+
+    /* ---- the dashboard probe ------------------------------------------- */
+    printf("dashboard probe:\n");
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        uint8_t probe[5] = { ETHAPP_CLA_DASHBOARD, ETHAPP_INS_APP_VERSION, 0, 0, 0 };
+        unhandled_calls = 0;
+        ethapp_handle(&sess, &h, probe, 5, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_OK, "0x9000, got 0x%04x", sw_of(out, olen));
+        CHECK(unhandled_calls == 0, "the probe must not be logged as unhandled");
+        /* format, then length-prefixed name */
+        CHECK(olen > 2 && out[0] == 1, "format byte is 1");
+        CHECK(out[1] == 8 && memcmp(out + 2, "Ethereum", 8) == 0,
+              "the app name is length-prefixed ASCII \"Ethereum\"");
+        printf("  ok   CLA 0xB0 INS 0x01 answers with the app name\n");
+
+        /* An unknown command must be REPORTED, not silently refused: a host
+           probe nobody anticipated is findable from the device log only if
+           the device says what it was asked. */
+        uint8_t odd[5] = { ETHAPP_CLA_DASHBOARD, 0x77, 0, 0, 0 };
+        unhandled_calls = 0;
+        ethapp_handle(&sess, &h, odd, 5, out, sizeof out, &olen);
+        CHECK(unhandled_calls == 1 && last_cla == ETHAPP_CLA_DASHBOARD && last_ins == 0x77,
+              "an unknown dashboard command is logged");
+        printf("  ok   an unknown command is reported, not silently refused\n");
+    }
+
+    /* ---- the chain code ------------------------------------------------ */
+    printf("extended public key:\n");
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        /* P2=1: the host wants the chain code so it can derive addresses. */
+        size_t n = build(apdu, ETHAPP_INS_GET_ADDRESS, 0x00, PATH, sizeof PATH);
+        apdu[3] = 0x01;
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_OK, "0x9000, got 0x%04x", sw_of(out, olen));
+        CHECK(olen == 1 + 65 + 1 + 40 + 32 + 2,
+              "the body must carry 32 more bytes of chain code, got %zu", olen);
+        printf("  ok   P2=1 appends the chain code\n");
+
+        /* P2=0 must NOT, or a host reads 32 bytes that are not there. */
+        n = build(apdu, ETHAPP_INS_GET_ADDRESS, 0x00, PATH, sizeof PATH);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(olen == 1 + 65 + 1 + 40 + 2, "P2=0 omits it, got %zu", olen);
+        printf("  ok   P2=0 omits it\n");
     }
 
     /* ---- the RLP completeness probe ------------------------------------ */

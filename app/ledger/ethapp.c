@@ -141,11 +141,27 @@ static int cmd_app_version(uint8_t *out, size_t out_cap, size_t *out_len) {
 
 static int cmd_get_config(uint8_t *out, size_t out_cap, size_t *out_len) {
     /* flags, then major.minor.patch as three decimal bytes.
-       Flag bit 0 is arbitraryDataEnabled — "blind signing" in MetaMask's
-       wording. We report it CLEAR: this device does not sign data it cannot
-       show you, which is the whole point of it, and claiming otherwise would
-       invite the host to skip its own warning. */
-    const uint8_t body[4] = { 0x00, 1, 0, 0 };
+     *
+     * The VERSION has to be a plausible modern one. A host compares it to
+     * decide which features it may use, and the 1.0.0 this first reported is
+     * older than any shipped Ethereum app — enough for a host to take a
+     * legacy path or refuse outright. It also disagreed with the 1.10.4 the
+     * dashboard reply gives, and a device that answers two different versions
+     * to two questions is a device a host cannot reason about.
+     *
+     * Bit 0 is arbitraryDataEnabled — MetaMask's "blind signing". It is set,
+     * and that is the accurate answer TODAY: this device will currently sign
+     * a transaction whose fields it has not decoded, saying so on its own
+     * screen. Reporting it clear would be a claim about a capability the
+     * device does not yet have, and would leave a host telling the user to
+     * enable a setting that does not exist here — stuck, with no screen to
+     * decide at.
+     *
+     * The screen is the consent surface, not this bit. When the decoder and
+     * its re-encode cross-check land, the warning goes away because the
+     * fields are shown; this flag stays set, because the device still signs
+     * contract calls. */
+    const uint8_t body[4] = { 0x01, 1, 10, 4 };
     return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
 }
 
