@@ -348,26 +348,57 @@ where
 #[cfg(test)]
 mod tests;
 
+/// What the device did, as the screen must report it.
+///
+/// Not a `bool`. The first version of this took `approved: bool`, and the
+/// firmware passed `false` for BOTH "you rejected it" and "you approved it
+/// but there was nothing to sign" — so a device that had just been approved
+/// displayed REJECTED. Two outcomes that differ collapsed onto one word
+/// because the type let them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Outcome {
+    /// A transaction was signed and the signature handed back.
+    Signed,
+    /// The user rejected it. Nothing was signed.
+    Rejected,
+    /// The user approved, but there was nothing to sign — no transaction had
+    /// arrived from a host. Distinct from both: the user said yes, and the
+    /// device still did nothing, which it has to admit rather than imply.
+    ApprovedNothingToSign,
+}
+
+impl Outcome {
+    fn banner(self) -> &'static str {
+        match self {
+            Outcome::Signed => "SIGNED",
+            Outcome::Rejected => "REJECTED",
+            Outcome::ApprovedNothingToSign => "APPROVED - BUT NOT SIGNED",
+        }
+    }
+
+    fn headline(self) -> &'static str {
+        match self {
+            Outcome::Signed => "The device signed it",
+            Outcome::Rejected => "Nothing was signed",
+            Outcome::ApprovedNothingToSign => "Nothing was signed",
+        }
+    }
+}
+
 /// The screen shown after a decision.
 ///
 /// A confirmation device has to close the loop: the person pressed something
 /// and the screen must say what it did, or the only feedback is whether money
-/// moved. Deliberately plain and large — this is read at a glance, not
-/// studied.
-pub fn draw_outcome<D>(d: &mut D, approved: bool, detail: &str) -> Result<(), D::Error>
+/// moved. Deliberately plain and large — read at a glance, not studied.
+pub fn draw_outcome<D>(d: &mut D, outcome: Outcome, detail: &str) -> Result<(), D::Error>
 where
     D: DrawTarget<Color = Gray2>,
 {
     d.clear(white())?;
-    let mut y = band(d, 0, 18, if approved { "SIGNED" } else { "REJECTED" })?;
+    let mut y = band(d, 0, 18, outcome.banner())?;
     y += 8;
 
-    y = field(
-        d,
-        y,
-        if approved { "The device signed" } else { "Nothing was signed" },
-        if approved { "" } else { "" },
-    )?;
+    y = field(d, y, "", outcome.headline())?;
     y += 4;
 
     for line in detail.split('\n') {

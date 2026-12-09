@@ -49,15 +49,37 @@ struct Debounce {
     pressed: bool,
     level: bool,
     since: Instant,
+    /// Set while the pin has read pressed ever since the thread started, and
+    /// has not yet been seen released.
+    ///
+    /// A button that is ALREADY down when the prompt appears is not a
+    /// decision about that prompt. It is a stuck pin, a floating input, a
+    /// wire shorted on the bench, or someone still holding the button from
+    /// the previous screen. Accepting it means the device decides before the
+    /// person has read anything — which is what it did: with no buttons
+    /// wired at all it rejected the transaction on its own.
+    ///
+    /// So a press only counts after the pin has been seen released once.
+    /// This is the same reason a terminal flushes pending input before it
+    /// prompts.
+    held_from_the_start: bool,
 }
 
 impl Debounce {
-    fn new(now: Instant) -> Self {
-        Self { pressed: false, level: false, since: now }
+    fn new(now: Instant, level_now: bool) -> Self {
+        Self {
+            pressed: level_now,
+            level: level_now,
+            since: now,
+            held_from_the_start: level_now,
+        }
     }
 
     /// Feed one reading. Returns `Some(true)` on a debounced press and
     /// `Some(false)` on a debounced release.
+    ///
+    /// A press is suppressed while the pin has never been seen released; see
+    /// `held_from_the_start`.
     fn update(&mut self, level: bool, now: Instant) -> Option<bool> {
         if level != self.level {
             self.level = level;
@@ -66,6 +88,12 @@ impl Debounce {
         }
         if level != self.pressed && now.duration_since(self.since) >= DEBOUNCE {
             self.pressed = level;
+            if !level {
+                // A release clears the guard: from here on, presses count.
+                self.held_from_the_start = false;
+            } else if self.held_from_the_start {
+                return None;
+            }
             return Some(level);
         }
         None
@@ -90,8 +118,25 @@ fn poll(tx: Sender<Decision>) {
     log::info!("buttons: PB1 (pin 29) reject, PB2 (pin 31) approve, ground pin 28");
 
     let now = Instant::now();
-    let mut l = Debounce::new(now);
-    let mut r = Debounce::new(now);
+    // The levels as found. Logged because a pin that reads pressed with
+    // nothing wired to it is the difference between "the user decided" and
+    // "the hardware decided", and that is not guessable from the outcome.
+    let left_now = left.is_low().unwrap_or(false);
+    let right_now = right.is_low().unwrap_or(false);
+    log::info!(
+        "buttons: at start PB1={} PB2={} (pressed = pin pulled to ground)",
+        if left_now { "DOWN" } else { "up" },
+        if right_now { "DOWN" } else { "up" },
+    );
+    if left_now || right_now {
+        log::warn!(
+            "buttons: a button reads DOWN with nothing pressed. If no switch is \
+             wired, the pad's pull-up is not holding the pin high. Presses are \
+             ignored until the pin is seen released, so this cannot decide for you."
+        );
+    }
+    let mut l = Debounce::new(now, left_now);
+    let mut r = Debounce::new(now, right_now);
     // When the approve button went down, if it is down.
     let mut holding: Option<Instant> = None;
     // Set once a hold has fired, so one long press cannot approve twice.

@@ -227,16 +227,20 @@ fn show_first_screen(account: Option<String>) {
 
     match decision {
         Some(buttons::Decision::Approved) => {
-            // Nothing is actually signed yet: the engine is not wired to a
-            // host, so there is no transaction to sign. Saying "SIGNED" here
-            // would be the one lie this device must never tell.
+            // Nothing is actually signed: the engine is not wired to a host,
+            // so there is no transaction. Saying "SIGNED" here would be the
+            // one lie this device must never tell — and saying "REJECTED",
+            // which an earlier `bool` made it say, is just as wrong.
             panel.show_outcome(
-                false,
-                "Approved, but nothing was signed:\nno transaction has been received\nfrom a host yet.",
+                eita_screens::Outcome::ApprovedNothingToSign,
+                "No transaction has arrived\nfrom a host yet, so there was\nnothing to sign.",
             );
         }
         Some(buttons::Decision::Rejected) => {
-            panel.show_outcome(false, "You rejected this transaction.");
+            panel.show_outcome(
+                eita_screens::Outcome::Rejected,
+                "You rejected this transaction.",
+            );
         }
         None => log::error!("panel: no button input available"),
     }

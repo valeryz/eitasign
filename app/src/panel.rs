@@ -119,8 +119,8 @@ impl Panel {
     }
 
     /// Draw the outcome of a decision and show it with a partial refresh.
-    pub fn show_outcome(&mut self, approved: bool, detail: &str) {
-        let _ = eita_screens::draw_outcome(&mut self.frame, approved, detail);
+    pub fn show_outcome(&mut self, outcome: eita_screens::Outcome, detail: &str) {
+        let _ = eita_screens::draw_outcome(&mut self.frame, outcome, detail);
         let full = !self.primed;
         self.show(full);
     }
