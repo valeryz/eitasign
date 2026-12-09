@@ -17,6 +17,26 @@ image's 64-byte HID pipe is exactly that, so changing only the USB id would
 have produced a device the browser still refused to open. These images present
 usage page 0xFFA0, which is what a real Ledger uses.
 
+## Before you pair it with a wallet that knows real Ledgers
+
+**"Forget this device" is class-wide.** In MetaMask it removes EVERY
+Ledger-derived account, not only the one plugged in. Pairing this board and
+then clearing it out cost three real Ledgers' accounts in MetaMask — the keys
+were safe on the devices, but every account had to be re-added by hand.
+
+So before pairing this board with a browser profile that already holds real
+hardware wallets:
+
+- Write down each existing account's address, its index, and **which HD path
+  it was added under** — "Ledger Live" is `m/44'/60'/i'/0/0`, "BIP44 Standard"
+  is `m/44'/60'/0'/0/i`, and the same seed gives entirely different addresses
+  under the two. Re-adding under the wrong one yields valid accounts that are
+  not yours.
+- Better: use a separate browser profile for this board, so its pairing state
+  cannot touch the one holding real devices.
+- Never have this board and a real Ledger plugged in together. Software
+  choosing "the Ledger" may choose this one.
+
 ## What this means
 
 A board flashed with these claims to be a **Ledger Nano S Plus** to every
