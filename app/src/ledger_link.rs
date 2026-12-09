@@ -138,6 +138,16 @@ extern "C" fn hook_pubkey_chain(ctx: *mut c_void, out_pub: *mut u8, out_chain: *
                     chain[0], chain[1], chain[2], chain[3]
                 );
             }
+            // The first address the host will LIST, computed the same way it
+            // will: child 0 of this node. Printed so the device's answer and
+            // the host's display can be compared directly, instead of through
+            // an account path that is one level deeper and looks unrelated.
+            let mut child: Vec<u32> = p.to_vec();
+            child.push(0);
+            if let Ok(a0) = wallet::address(c.seed.as_slice(), &child) {
+                log::info!("ledger:   host should list first: {}",
+                           wallet::format_address(&a0));
+            }
             unsafe {
                 core::ptr::copy_nonoverlapping(pk.as_ptr(), out_pub, 65);
                 core::ptr::copy_nonoverlapping(chain.as_ptr(), out_chain, 32);
@@ -278,6 +288,19 @@ pub fn serve(seed: wallet::Seed, panel: Box<Panel>,
         if rc != 0 {
             log::error!("ledger: no room for the response");
             continue;
+        }
+
+        // The reply, as bytes. When a host stops talking after a successful
+        // exchange, the question is what it made of the answer — and that is
+        // not visible from the request alone.
+        {
+            let show = out_len.min(12);
+            let mut hex = String::with_capacity(show * 3);
+            for b in &apdu_out[..show] {
+                hex.push_str(&format!("{b:02x} "));
+            }
+            log::info!("ledger: -> {out_len} bytes: {hex}{}",
+                       if out_len > show { ".." } else { "" });
         }
 
         let n = unsafe {
