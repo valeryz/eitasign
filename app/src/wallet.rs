@@ -40,6 +40,14 @@ extern "C" {
         path_len: u32,
     ) -> c_int;
 
+    fn wallet_pubkey(
+        out: *mut u8,
+        seed: *const u8,
+        seed_len: u32,
+        path: *const u32,
+        path_len: u32,
+    ) -> c_int;
+
     fn wallet_sign(
         out_r: *mut u8,
         out_s: *mut u8,
@@ -95,6 +103,25 @@ pub fn address(seed: &[u8], path: &[u32]) -> Result<[u8; 20], WalletError> {
     let mut out = [0u8; 20];
     let rc = unsafe {
         wallet_address(
+            out.as_mut_ptr(),
+            seed.as_ptr(),
+            seed.len() as u32,
+            path.as_ptr(),
+            path.len() as u32,
+        )
+    };
+    status(rc)?;
+    Ok(out)
+}
+
+/// The uncompressed public key (65 bytes) at `path`.
+pub fn pubkey(seed: &[u8], path: &[u32]) -> Result<[u8; 65], WalletError> {
+    if path.len() > MAX_PATH {
+        return Err(WalletError::Path);
+    }
+    let mut out = [0u8; 65];
+    let rc = unsafe {
+        wallet_pubkey(
             out.as_mut_ptr(),
             seed.as_ptr(),
             seed.len() as u32,

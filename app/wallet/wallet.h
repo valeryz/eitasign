@@ -36,6 +36,13 @@ WalletStatus wallet_address(uint8_t out[20],
                             const uint8_t *seed, uint32_t seed_len,
                             const uint32_t *path, uint32_t path_len);
 
+/* The uncompressed public key (65 bytes, 0x04-prefixed) at `path`. A host
+   asks for this when adding an account; it is not secret, but it is still
+   derived and wiped inside one call like everything else here. */
+WalletStatus wallet_pubkey(uint8_t out[65],
+                           const uint8_t *seed, uint32_t seed_len,
+                           const uint32_t *path, uint32_t path_len);
+
 /* Sign `hash` with the key at `path`. `out_recid` receives the recovery id;
    the caller turns that into `v` — EIP-155 for legacy transactions, the bare
    y-parity for EIP-2718 typed ones. */

@@ -411,3 +411,110 @@ where
     band(d, HEIGHT as i32 - 16, 16, "L review again")?;
     Ok(())
 }
+
+/// Show an address for the host to use, and ask the person to confirm it.
+///
+/// The host asks for this when a wallet adds an account. Confirming on the
+/// device is the whole defence against a host that displays one address and
+/// uses another, so the digits are the content and everything else is
+/// furniture.
+pub fn draw_address<D>(d: &mut D, address: &str, dev_key: bool) -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    d.clear(white())?;
+    let mut y = band(d, 0, 18, "USE THIS ACCOUNT?")?;
+    if dev_key {
+        y = band(d, y, 16, Warning::DevKey.text())?;
+    }
+    y += 10;
+
+    y = label_line(d, y, "The host wants to use")?;
+    y += 4;
+    y = address_block(d, y, address)?;
+    y += 10;
+
+    for line in [
+        "Check these digits against",
+        "the ones on the host's screen.",
+        "They must match exactly.",
+    ] {
+        y = label_line(d, y, line)?;
+    }
+
+    band(d, HEIGHT as i32 - 16, 16, "L reject      hold R use")?;
+    Ok(())
+}
+
+/// A transaction the device received but did not read.
+///
+/// The honest screen for raw bytes. A host's signing request arrives as
+/// encoded transaction data; until the device decodes it AND proves the decode
+/// faithful by re-encoding to the same bytes, it cannot say what the
+/// transaction does — and must not imply that it can.
+///
+/// What it shows instead is the one thing it does know: the hash that is about
+/// to be signed. That is checkable against the host, and it is what a careful
+/// person compares.
+pub fn draw_blind_tx<D>(d: &mut D, hash: &str, byte_len: usize, dev_key: bool)
+    -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    d.clear(white())?;
+    let mut y = band(d, 0, 18, "SIGN REQUEST")?;
+    y = band(d, y, 16, "FIELDS NOT READ - BLIND SIGN")?;
+    if dev_key {
+        y = band(d, y, 16, Warning::DevKey.text())?;
+    }
+    y += 8;
+
+    y = label_line(d, y, "This device received a transaction")?;
+    y = label_line(d, y, "but has not decoded its fields.")?;
+    y = label_line(d, y, "It cannot tell you what it does.")?;
+    y += 6;
+
+    y = rule(d, y)?;
+    y = label_line(d, y, "Hash to be signed")?;
+    y = address_block(d, y, hash)?;
+    y += 6;
+
+    let mut buf = [0u8; 24];
+    y = label_line(d, y, "Length")?;
+    y = label_line(d, y, usize_str(byte_len, &mut buf))?;
+
+    band(d, HEIGHT as i32 - 16, 16, "L reject      hold R sign")?;
+    Ok(())
+}
+
+/// Wrap a long hex string over as many lines as it needs.
+fn address_block<D>(d: &mut D, y: i32, text: &str) -> Result<i32, D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    let mut y = y;
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let end = core::cmp::min(i + ADDR_CHARS_PER_LINE, bytes.len());
+        let line = core::str::from_utf8(&bytes[i..end]).unwrap_or("?");
+        y = label_line(d, y, line)?;
+        i = end;
+    }
+    Ok(y)
+}
+
+/// Decimal, without an allocator.
+fn usize_str(mut v: usize, buf: &mut [u8; 24]) -> &str {
+    if v == 0 {
+        buf[0] = b'0';
+        return core::str::from_utf8(&buf[..1]).unwrap_or("0");
+    }
+    let mut i = buf.len();
+    while v > 0 && i > 0 {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    core::str::from_utf8(&buf[i..]).unwrap_or("?")
+}

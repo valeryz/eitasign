@@ -107,6 +107,8 @@ fn build_wallet(engine: &PathBuf, c: &PathBuf, lean_c: &PathBuf) {
         .define("ECMULT_WINDOW_SIZE", "4")
         .flag(&format!("-include{}", decl.display()))
         .include(&wallet)
+        .include("ledger")
+        .include("host")
         .include(c)
         .include(c.join("rv32/include"))
         .include(lean_c)
@@ -118,6 +120,14 @@ fn build_wallet(engine: &PathBuf, c: &PathBuf, lean_c: &PathBuf) {
         .file(wallet.join("sign.c"))
         .file(wallet.join("wallet.c"))
         .file(wallet.join("wallet_selftest.c"))
+        .file(wallet.join("txsign.c"))
+        // The Ledger-compatible host interface: framing and commands.
+        .file(PathBuf::from("ledger").join("apdu.c"))
+        .file(PathBuf::from("ledger").join("ethapp.c"))
+        // The transaction encoder the signing path shares with the witness
+        // layer: one encoder, so what is displayed and what is signed cannot
+        // come from two.
+        .file(PathBuf::from("host").join("wit_tx.c"))
         .file(secp.join("src/secp256k1.c"))
         .file(secp.join("src/precomputed_ecmult.c"))
         .file(secp.join("src/precomputed_ecmult_gen.c"));

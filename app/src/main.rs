@@ -11,6 +11,7 @@
 
 mod buttons;
 mod hal;
+mod ledger_link;
 mod panel;
 mod wallet;
 
@@ -146,8 +147,8 @@ fn main() {
     }
 
     run_wallet_selftest();
-    let account = report_account();
-    show_first_screen(account);
+    report_account();
+    serve_host();
 
     // leave the result visible rather than exiting into the launcher
     loop {
@@ -181,88 +182,42 @@ fn run_wallet_selftest() {
     }
 }
 
-/// Put a confirmation on the panel.
+/// Serve the USB link: this is the device acting as a hardware wallet.
 ///
-/// A fixed transaction for now: the engine is not yet wired to the APDU
-/// layer's `confirm_tx` hook, so this proves the panel, the renderer and the
-/// wiring rather than a real simulation. The screen says `NOT SIMULATED` for
-/// exactly that reason — the one thing this must not do is look like a
-/// confirmation it has not earned.
-fn show_first_screen(account: Option<String>) {
-    let mut panel = match panel::Panel::boxed() {
+/// Everything above this point is self-test. From here the device answers a
+/// host — MetaMask, Safe, Rabby, anything that speaks to a Ledger — and the
+/// panel is what the person uses to decide.
+fn serve_host() {
+    let seed = match wallet::device_seed() {
+        Ok(s) => s,
+        Err(e) => {
+            log::error!(
+                "eita: no device seed ({e:?}) — refusing to serve a host. \
+                 A wallet with no key it can justify is worse than no wallet."
+            );
+            return;
+        }
+    };
+
+    let panel = match panel::Panel::boxed() {
         Ok(p) => p,
         Err(e) => {
-            log::error!("panel: not available: {e}");
+            // No screen means no informed consent, and signing without it is
+            // precisely what this device exists not to do.
+            log::error!("eita: no panel ({e}) — refusing to serve a host");
             return;
         }
     };
 
-    let from = account.unwrap_or_else(|| "0x (no account)".into());
-    let tx = eita_screens::TxSummary {
-        from: &from,
-        to: Some("0x3535353535353535353535353535353535353535"),
-        to_label: None,
-        value: "1.5 ETH",
-        network: "Ethereum (1)",
-        max_fee: "0.00042 ETH",
-        call: None,
-        effect: eita_screens::Effect::Unsimulated {
-            why: "engine not yet wired to the host",
-        },
-    };
-
-    let rx = match buttons::start() {
+    let buttons = match buttons::start() {
         Ok(rx) => rx,
         Err(e) => {
-            log::error!("{e}");
-            // Still show the transaction: a device with no buttons can at
-            // least be read. It just cannot be answered.
-            panel.show_confirm(&tx, wallet::DEV_KEY);
-            panel.rest();
+            log::error!("eita: no buttons ({e}) — refusing to serve a host");
             return;
         }
     };
 
-    // A bench loop: review, decide, see the outcome, press L to review again.
-    // Without the loop the device answers one question and then ignores every
-    // button for ever, which on a bench means reaching for the power.
-    loop {
-        panel.show_confirm(&tx, wallet::DEV_KEY);
-        log::info!("panel: waiting for a decision");
-
-        // The rails stay on across the wait: the outcome screen is a partial
-        // refresh, and the wait is bounded below by a human.
-        let decision = match rx.recv() {
-            Ok(d) => d,
-            Err(_) => {
-                log::error!("buttons: the polling thread stopped");
-                break;
-            }
-        };
-
-        match decision {
-            buttons::Decision::Approved => panel.show_outcome(
-                eita_screens::Outcome::ApprovedNothingToSign,
-                "No transaction has arrived\nfrom a host yet, so there was\nnothing to sign.",
-            ),
-            buttons::Decision::Rejected => panel.show_outcome(
-                eita_screens::Outcome::Rejected,
-                "You rejected this transaction.",
-            ),
-        }
-
-        // Wait for the way back. Any decision does it: the outcome screen
-        // offers "L review again", and a hold on R should not strand someone
-        // who reached for the wrong button.
-        log::info!("panel: press a button to review again");
-        if rx.recv().is_err() {
-            log::error!("buttons: the polling thread stopped");
-            break;
-        }
-    }
-
-    // Do not leave the panel's high-voltage rails on.
-    panel.rest();
+    ledger_link::serve(seed, panel, buttons, wallet::DEV_KEY);
 }
 
 /// Derive and log this device's account, if it has a seed to derive from.

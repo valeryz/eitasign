@@ -1,0 +1,239 @@
+//! The Ledger-compatible USB link: what MetaMask, Safe and Rabby talk to.
+//!
+//! Reads 64-byte HID reports, reassembles APDUs (`app/ledger/apdu.c`), answers
+//! them (`app/ledger/ethapp.c`), and frames the replies back. The protocol
+//! layers are C and already tested on a workstation; this is the part that can
+//! only be tested against a real host, so it is kept as thin as possible.
+//!
+//! The kernel must have been built with `cargo xtask dabao-ledger`, which
+//! presents Ledger's USB identity and a vendor-defined HID usage page. Without
+//! it the reports still flow, but no host's Ledger support will look for this
+//! device — and a browser will refuse the FIDO usage page outright.
+
+use core::ffi::c_void;
+
+use crate::{buttons, panel::Panel, wallet};
+
+/// Mirrors `EthHooks` in app/ledger/ethapp.h. Field order and types must match
+/// exactly; this is the one place where a mismatch is silent on a 64-bit host
+/// and wrong on the device.
+#[repr(C)]
+struct EthHooks {
+    address: extern "C" fn(*mut c_void, *mut u8, *const u32, u32) -> i32,
+    sign: extern "C" fn(*mut c_void, *mut u8, *mut u8, *mut u8, *const u32, u32, *const u8) -> i32,
+    pubkey: extern "C" fn(*mut c_void, *mut u8, *const u32, u32) -> i32,
+    confirm_address: extern "C" fn(*mut c_void, *const u8) -> i32,
+    confirm_tx: extern "C" fn(*mut c_void, *const u8, usize, *const u32, u32) -> i32,
+    ctx: *mut c_void,
+}
+
+#[repr(C)]
+struct ApduReasm {
+    buf: [u8; 1024],
+    channel: u16,
+    declared: u16,
+    have: u16,
+    next_seq: u16,
+    started: u8,
+}
+
+#[repr(C)]
+struct EthSession {
+    tx: [u8; 2048],
+    tx_len: u16,
+    path: [u32; 8],
+    path_len: u8,
+    in_progress: u8,
+}
+
+extern "C" {
+    fn eita_keccak256(input: *const u8, len: usize, out: *mut u8);
+    fn apdu_reasm_init(r: *mut ApduReasm);
+    fn apdu_reasm_push(r: *mut ApduReasm, report: *const u8, len: usize) -> i32;
+    fn apdu_frame(out: *mut u8, out_cap: usize, channel: u16,
+                  apdu: *const u8, apdu_len: usize) -> usize;
+    fn ethapp_session_init(s: *mut EthSession);
+    fn ethapp_handle(s: *mut EthSession, h: *const EthHooks,
+                     apdu: *const u8, len: usize,
+                     out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32;
+}
+
+const APDU_DONE: i32 = 1;
+
+/// Everything the hooks need. Lives for the whole session; the raw pointer
+/// handed to C points at this and nothing else.
+struct Ctx {
+    seed: wallet::Seed,
+    panel: Box<Panel>,
+    buttons: std::sync::mpsc::Receiver<buttons::Decision>,
+    dev_key: bool,
+}
+
+fn path_slice<'a>(path: *const u32, n: u32) -> &'a [u32] {
+    // SAFETY: C passes a pointer to `n` indices it parsed from the APDU, and
+    // ethapp.c bounds `n` by ETHAPP_MAX_PATH before calling.
+    unsafe { core::slice::from_raw_parts(path, n as usize) }
+}
+
+extern "C" fn hook_address(ctx: *mut c_void, out: *mut u8, path: *const u32, n: u32) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    match wallet::address(c.seed.as_slice(), path_slice(path, n)) {
+        Ok(a) => {
+            unsafe { core::ptr::copy_nonoverlapping(a.as_ptr(), out, 20) };
+            0
+        }
+        Err(e) => {
+            log::error!("ledger: address derivation failed: {e:?}");
+            -1
+        }
+    }
+}
+
+extern "C" fn hook_pubkey(ctx: *mut c_void, out: *mut u8, path: *const u32, n: u32) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    match wallet::pubkey(c.seed.as_slice(), path_slice(path, n)) {
+        Ok(p) => {
+            unsafe { core::ptr::copy_nonoverlapping(p.as_ptr(), out, 65) };
+            0
+        }
+        Err(e) => {
+            log::error!("ledger: pubkey failed: {e:?}");
+            -1
+        }
+    }
+}
+
+extern "C" fn hook_sign(ctx: *mut c_void, out_r: *mut u8, out_s: *mut u8,
+                        out_recid: *mut u8, path: *const u32, n: u32,
+                        hash: *const u8) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    let h: [u8; 32] = unsafe { core::slice::from_raw_parts(hash, 32) }
+        .try_into()
+        .expect("32 bytes");
+    match wallet::sign(c.seed.as_slice(), path_slice(path, n), &h) {
+        Ok(sig) => {
+            unsafe {
+                core::ptr::copy_nonoverlapping(sig.r.as_ptr(), out_r, 32);
+                core::ptr::copy_nonoverlapping(sig.s.as_ptr(), out_s, 32);
+                *out_recid = sig.recid;
+            }
+            0
+        }
+        Err(e) => {
+            log::error!("ledger: signing failed: {e:?}");
+            -1
+        }
+    }
+}
+
+extern "C" fn hook_confirm_address(ctx: *mut c_void, addr: *const u8) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    let a: [u8; 20] = unsafe { core::slice::from_raw_parts(addr, 20) }
+        .try_into()
+        .expect("20 bytes");
+    let text = wallet::format_address(&a);
+    log::info!("ledger: host asks to show {text}");
+    c.panel.show_address(&text, c.dev_key);
+    let approved = matches!(c.buttons.recv(), Ok(buttons::Decision::Approved));
+    log::info!("ledger: address {}", if approved { "approved" } else { "rejected" });
+    approved as i32
+}
+
+extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
+                              _path: *const u32, _n: u32) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    let bytes = unsafe { core::slice::from_raw_parts(raw, len) };
+    log::info!("ledger: host asks to sign {len} bytes");
+
+    // The transaction arrives as raw RLP, so what is displayed has to come
+    // from decoding it — and a decoder is exactly what this project avoided
+    // elsewhere. Until the decode-then-re-encode cross-check is in place,
+    // this says plainly that the fields were not read, rather than showing a
+    // confident summary it cannot justify.
+    let mut h = [0u8; 32];
+    unsafe { eita_keccak256(bytes.as_ptr(), bytes.len(), h.as_mut_ptr()) };
+    let mut hex = String::with_capacity(66);
+    hex.push_str("0x");
+    for b in h {
+        hex.push(core::char::from_digit((b >> 4) as u32, 16).unwrap());
+        hex.push(core::char::from_digit((b & 0xf) as u32, 16).unwrap());
+    }
+    c.panel.show_blind_tx(&hex, len, c.dev_key);
+
+    let approved = matches!(c.buttons.recv(), Ok(buttons::Decision::Approved));
+    log::info!("ledger: transaction {}", if approved { "approved" } else { "rejected" });
+    approved as i32
+}
+
+/// Serve the USB link. Never returns while the device is up.
+pub fn serve(seed: wallet::Seed, panel: Box<Panel>,
+             buttons: std::sync::mpsc::Receiver<buttons::Decision>,
+             dev_key: bool) {
+    let usb = usb_bao1x::UsbHid::new();
+    log::info!("ledger: serving APDUs on the 64-byte HID pipe");
+
+    let mut ctx = Ctx { seed, panel, buttons, dev_key };
+    let hooks = EthHooks {
+        address: hook_address,
+        sign: hook_sign,
+        pubkey: hook_pubkey,
+        confirm_address: hook_confirm_address,
+        confirm_tx: hook_confirm_tx,
+        ctx: &mut ctx as *mut Ctx as *mut c_void,
+    };
+
+    // Both are large; neither belongs on a 128 KiB stack by value.
+    let mut reasm: Box<ApduReasm> = unsafe { Box::new_zeroed().assume_init() };
+    let mut session: Box<EthSession> = unsafe { Box::new_zeroed().assume_init() };
+    unsafe {
+        apdu_reasm_init(&mut *reasm);
+        ethapp_session_init(&mut *session);
+    }
+
+    let mut apdu_out = vec![0u8; 1024];
+    let mut reports = vec![0u8; 64 * 32];
+
+    loop {
+        let report = usb.u2f_wait_incoming();
+        let report = match report {
+            Ok(r) => r,
+            Err(e) => {
+                log::error!("ledger: USB read failed: {e:?}");
+                continue;
+            }
+        };
+
+        let st = unsafe {
+            apdu_reasm_push(&mut *reasm, report.packet.as_ptr(), report.packet.len())
+        };
+        if st != APDU_DONE {
+            if st < 0 {
+                log::warn!("ledger: malformed report (status {st}), waiting for a fresh APDU");
+            }
+            continue;
+        }
+
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            ethapp_handle(&mut *session, &hooks, reasm.buf.as_ptr(), reasm.have as usize,
+                          apdu_out.as_mut_ptr(), apdu_out.len(), &mut out_len)
+        };
+        if rc != 0 {
+            log::error!("ledger: no room for the response");
+            continue;
+        }
+
+        let n = unsafe {
+            apdu_frame(reports.as_mut_ptr(), reports.len(), reasm.channel,
+                       apdu_out.as_ptr(), out_len)
+        };
+        for i in 0..n {
+            let mut r = usb_bao1x::RawFidoReport::default();
+            r.packet.copy_from_slice(&reports[i * 64..(i + 1) * 64]);
+            if let Err(e) = usb.u2f_send(r) {
+                log::error!("ledger: USB write failed: {e:?}");
+                break;
+            }
+        }
+    }
+}

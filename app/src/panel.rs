@@ -141,6 +141,18 @@ impl Panel {
         }
     }
 
+    /// Ask the person to confirm an address the host wants to use.
+    pub fn show_address(&mut self, address: &str, dev_key: bool) {
+        let _ = eita_screens::draw_address(&mut self.frame, address, dev_key);
+        self.show(true);
+    }
+
+    /// A signing request whose fields the device has not decoded.
+    pub fn show_blind_tx(&mut self, hash: &str, byte_len: usize, dev_key: bool) {
+        let _ = eita_screens::draw_blind_tx(&mut self.frame, hash, byte_len, dev_key);
+        self.show(true);
+    }
+
     /// Draw the outcome of a decision and show it.
     pub fn show_outcome(&mut self, outcome: eita_screens::Outcome, detail: &str) {
         let _ = eita_screens::draw_outcome(&mut self.frame, outcome, detail);

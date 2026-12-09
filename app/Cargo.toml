@@ -62,6 +62,10 @@ xous-names = { package = "xous-api-names", version = "0.9.71" }
 bao1x-api = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5397e1b488c081566cef2c0e597e05426f67c1c3", features = ["std"] }
 bao1x-hal = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5397e1b488c081566cef2c0e597e05426f67c1c3", features = ["std", "board-dabao"] }
 bao1x-hal-service = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5397e1b488c081566cef2c0e597e05426f67c1c3" }
+# The USB stack: the 64-byte HID pipe that carries Ledger APDUs. Its
+# `u2f_send` / `u2f_wait_incoming` move exactly the reports the framing needs,
+# whichever report descriptor the kernel was built with.
+usb-bao1x = { git = "https://github.com/betrusted-io/xous-core.git", rev = "5397e1b488c081566cef2c0e597e05426f67c1c3" }
 # bao1x-hal's `std` build needs utralib's `std` (AtomicCsr), which xous-core's
 # workspace switches on through another crate; here it has to be explicit.
 utralib = { version = "0.1.27", default-features = false, features = ["bao1x", "std"] }

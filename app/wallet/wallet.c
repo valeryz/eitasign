@@ -55,6 +55,18 @@ WalletStatus wallet_address(uint8_t out[20],
     return with_key(seed, seed_len, path, path_len, do_address, out);
 }
 
+static WalletStatus do_pubkey(const uint8_t key[32], void *ctx) {
+    return (bip32_pubkey_uncompressed((uint8_t *)ctx, key) == BIP32_OK)
+             ? WALLET_OK : WALLET_E_DERIVE;
+}
+
+WalletStatus wallet_pubkey(uint8_t out[65],
+                           const uint8_t *seed, uint32_t seed_len,
+                           const uint32_t *path, uint32_t path_len) {
+    memset(out, 0, 65);
+    return with_key(seed, seed_len, path, path_len, do_pubkey, out);
+}
+
 struct SignCtx {
     const uint8_t *hash;
     EthSig sig;
