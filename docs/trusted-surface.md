@@ -232,6 +232,46 @@ UI has to say that rather than imply it.
 
 ---
 
+### It signed a transaction the network accepted (2026-12-09)
+
+Sepolia `0x9aa3c5fbc94d1b2aac14c910443a762281543bae557f534a878b75870359bfff`,
+status 1, from `0x401df6a92be71fd51e3246774bf6d113cc808921` — the device's own
+account — nonce 0, type 2, 0.01 ETH, signed by holding a button next to the
+e-paper screen while MetaMask drove the device over USB as a Ledger.
+
+The end-to-end path: a seed the keystore wraps with hardware-held material,
+BIP-32 derivation, secp256k1 on the rv32 backend, an EIP-1559 encoding emitted
+from Lean, the confirmation screen, the button, and the signature returned
+over the Ledger HID protocol.
+
+**What the network checked that nothing here could.** Two things were marked
+in the source as assumptions, because Ledger's own specification for them is
+404 at every URL:
+
+* `ETHAPP_ASSUMES_PATH_FIRST` — that the derivation path precedes the
+  transaction bytes in `SIGN_TRANSACTION`'s first chunk. Wrong, and the hash
+  would have covered different bytes: the signature would have recovered to
+  some other address, so the transaction would have come from a stranger or
+  been rejected outright.
+* `eth_v_for_tx` for typed transactions — the bare y-parity rather than
+  EIP-155's form. Wrong, and it would not have validated.
+
+Both are now confirmed, by Ethereum, which is the only authority that counts
+for either.
+
+**What it does not establish.** The screen said `FIELDS NOT READ - BLIND
+SIGN`, and that was true: the device showed the hash it was about to sign and
+could not say what the transaction did. This is a working hardware wallet and
+not yet a clear-signing one. The engine, the witness layer and the
+confirmation renderer are all built and tested; what is missing is the
+decoder that turns a host's raw transaction into fields, together with the
+re-encode cross-check that proves the decode faithful.
+
+The key also remains a developer-mode one — see above — so this was a testnet
+transaction and should stay that way until the keystore is provisioned.
+
+---
+
 ## 4. Trusted — the honest list
 
 ### In the backend
