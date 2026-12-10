@@ -86,6 +86,13 @@ struct Ctx {
     panel: Box<Panel>,
     buttons: std::sync::mpsc::Receiver<buttons::Decision>,
     dev_key: bool,
+    /// A `SafeTx` preimage offered by a host-side helper on the side
+    /// channel, waiting for the typed-data request it claims to describe.
+    ///
+    /// Untrusted, and taken rather than borrowed: it is consumed by the next
+    /// typed-data request whether or not it proves out, so a preimage can
+    /// never be shown beside a second, different signature.
+    pending_safe_tx: Option<Vec<u8>>,
 }
 
 fn path_slice<'a>(path: *const u32, n: u32) -> &'a [u32] {
@@ -228,15 +235,103 @@ fn hex32(b: &[u8]) -> String {
     s
 }
 
+/// Draw the Safe screen if — and only if — a supplied preimage proves out.
+///
+/// Returns `true` when it drew. A `false` means the caller must fall back to
+/// the hashes screen: a preimage that does not match describes some other
+/// transaction, and putting its fields in front of a person about to sign
+/// would be a lie the device told, not one the host told.
+fn try_safe_tx(c: &mut Ctx, domain: &[u8; 32], hash_struct: &[u8; 32]) -> bool {
+    let packed = match c.pending_safe_tx.take() {
+        Some(p) => p,
+        None => return false,
+    };
+    let view = match wallet::verify_safe_tx(&packed, domain, hash_struct) {
+        Ok(v) => v,
+        Err(wallet::SafeTxRefusal::Mismatch) => {
+            log::warn!("ledger: a SafeTx preimage was offered and does NOT hash                         to what is being signed; showing the hashes instead");
+            return false;
+        }
+        Err(wallet::SafeTxRefusal::Malformed(st)) => {
+            log::warn!("ledger: the SafeTx preimage did not parse (status {st})");
+            return false;
+        }
+    };
+
+    let value = wallet::format_ether(&view.value, 18);
+    let call = view.selector_text();
+    let summary = eita_screens::SafeTxSummary {
+        safe: &wallet::format_address(&view.safe),
+        from: &c.account,
+        to: &wallet::format_address(&view.to),
+        value: &alloc_ether(&value),
+        call: call.as_deref(),
+        delegate: view.delegate(),
+        network: &wallet::chain_name(view.chain_id),
+        nonce: &dec256(&view.nonce),
+        // Nothing has been simulated yet: the preimage proves WHAT is being
+        // authorised, not what it would do. Claiming otherwise here is the
+        // one mistake this whole file is arranged to avoid.
+        effect: eita_screens::Effect::Unsimulated {
+            why: "The inner call has not been executed. \
+                  This approval authorises it.",
+        },
+    };
+    log::info!("ledger: SafeTx PROVED against the signing hash: safe {} to {}                 value {} nonce {}",
+               wallet::format_address(&view.safe),
+               wallet::format_address(&view.to), value, dec256(&view.nonce));
+    c.panel.show_safe_tx(&summary, c.dev_key);
+    true
+}
+
+/// A 32-byte big-endian value as decimal. Used for the Safe nonce, which is
+/// small in practice but is a uint256 in the struct and is not ours to
+/// truncate.
+fn dec256(be: &[u8; 32]) -> String {
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = *be;
+    loop {
+        let mut rem: u32 = 0;
+        for b in n.iter_mut() {
+            let cur = (rem << 8) | *b as u32;
+            *b = (cur / 10) as u8;
+            rem = cur % 10;
+        }
+        digits.push(rem as u8);
+        if n.iter().all(|&x| x == 0) {
+            break;
+        }
+    }
+    let mut s = String::with_capacity(digits.len());
+    for d in digits.iter().rev() {
+        s.push((b'0' + d) as char);
+    }
+    s
+}
+
+/// `value` already carries the digits; this adds the unit the screen expects.
+fn alloc_ether(value: &str) -> String {
+    let mut s = String::with_capacity(value.len() + 4);
+    s.push_str(value);
+    s.push_str(" ETH");
+    s
+}
+
 extern "C" fn hook_confirm_typed_hashes(ctx: *mut c_void, domain: *const u8,
                                         hash_struct: *const u8,
                                         _path: *const u32, _n: u32) -> i32 {
     let c = unsafe { &mut *(ctx as *mut Ctx) };
     let d = unsafe { core::slice::from_raw_parts(domain, 32) };
     let h = unsafe { core::slice::from_raw_parts(hash_struct, 32) };
+    let mut da = [0u8; 32];
+    let mut ha = [0u8; 32];
+    da.copy_from_slice(d);
+    ha.copy_from_slice(h);
     log::info!("ledger: typed data, hashes only: domain {} struct {}",
                hex32(d), hex32(h));
-    c.panel.show_typed_hashes(&hex32(d), &hex32(h), c.dev_key);
+    if !try_safe_tx(c, &da, &ha) {
+        c.panel.show_typed_hashes(&hex32(d), &hex32(h), c.dev_key);
+    }
     let approved = matches!(c.buttons.recv(), Ok(buttons::Decision::Approved));
     log::info!("ledger: typed data {}", if approved { "approved" } else { "rejected" });
     if !approved {
@@ -335,7 +430,7 @@ pub fn serve(seed: wallet::Seed, panel: Box<Panel>,
     let account = wallet::address(seed.as_slice(), &wallet::ETH_PATH)
         .map(|a| wallet::format_address(&a))
         .unwrap_or_else(|_| String::from("0x (unknown)"));
-    let mut ctx = Ctx { seed, account, panel, buttons, dev_key };
+    let mut ctx = Ctx { seed, account, panel, buttons, dev_key, pending_safe_tx: None };
     let hooks = EthHooks {
         address: hook_address,
         sign: hook_sign,

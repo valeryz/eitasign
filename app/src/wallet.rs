@@ -376,6 +376,105 @@ pub fn decode_tx(raw: &[u8]) -> Result<TxView, &'static str> {
     Err(reason)
 }
 
+/* ---- a Safe transaction proved against the hash being signed ---------- */
+
+/// Mirrors `SafeTxView` in wallet/safetx.h.
+#[repr(C)]
+#[derive(Default)]
+pub struct SafeTxView {
+    pub chain_id: u64,
+    pub data_len: u32,
+    pub safe: [u8; 20],
+    pub to: [u8; 20],
+    pub value: [u8; 32],
+    pub nonce: [u8; 32],
+    pub selector: [u8; 4],
+    pub has_selector: u8,
+    pub operation: u8,
+}
+
+impl SafeTxView {
+    /// True for DELEGATECALL, which runs the target's code with the Safe's
+    /// own storage and balance. Worth saying out loud on the screen: it is
+    /// the difference between spending from the Safe and becoming it.
+    pub fn delegate(&self) -> bool {
+        self.operation == 1
+    }
+
+    pub fn selector_text(&self) -> Option<String> {
+        if self.has_selector == 0 {
+            return None;
+        }
+        let mut s = String::with_capacity(32);
+        s.push_str("0x");
+        for b in self.selector.iter() {
+            s.push(core::char::from_digit((b >> 4) as u32, 16).unwrap());
+            s.push(core::char::from_digit((b & 0xf) as u32, 16).unwrap());
+        }
+        s.push_str(" · ");
+        push_u32(&mut s, self.data_len);
+        s.push_str(" bytes");
+        Some(s)
+    }
+}
+
+fn push_u32(s: &mut String, mut v: u32) {
+    if v == 0 {
+        s.push('0');
+        return;
+    }
+    let mut d = [0u8; 10];
+    let mut n = 0;
+    while v > 0 {
+        d[n] = (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        s.push((b'0' + d[n]) as char);
+    }
+}
+
+extern "C" {
+    fn safetx_check(packed: *const u8, len: usize, domain: *const u8,
+                    hash_struct: *const u8, out: *mut SafeTxView,
+                    status: *mut c_int) -> c_int;
+}
+
+/// Why a supplied preimage could not be displayed.
+pub enum SafeTxRefusal {
+    /// It parsed and describes a DIFFERENT transaction from the one being
+    /// signed. Nothing from it may be shown.
+    Mismatch,
+    /// It is not a preimage blob this build understands.
+    Malformed(i32),
+}
+
+/// Prove a host-supplied `SafeTx` preimage against the two hashes the wallet
+/// is being asked to sign.
+///
+/// The helper that supplied `packed` is not trusted and does not need to be:
+/// `Ok` means the fields hash to exactly `domain` and `hash_struct`, so
+/// signing those hashes signs these fields. On `Err` the caller must fall
+/// back to the blind-signing screen rather than display anything from
+/// `packed` — fields that do not match are fields from another transaction.
+pub fn verify_safe_tx(packed: &[u8], domain: &[u8; 32], hash_struct: &[u8; 32])
+    -> Result<SafeTxView, SafeTxRefusal>
+{
+    let mut v = SafeTxView::default();
+    let mut st: c_int = 0;
+    let rc = unsafe {
+        safetx_check(packed.as_ptr(), packed.len(), domain.as_ptr(),
+                     hash_struct.as_ptr(), &mut v, &mut st)
+    };
+    match rc {
+        0 => Ok(v),
+        1 => Err(SafeTxRefusal::Mismatch),
+        _ => Err(SafeTxRefusal::Malformed(st as i32)),
+    }
+}
+
 /// A 32-byte big-endian wei amount as ether, EXACTLY.
 ///
 /// Fixed-point over the raw bytes rather than floating point: a wei value

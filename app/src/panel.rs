@@ -153,6 +153,14 @@ impl Panel {
         self.show(true);
     }
 
+    /// A Safe transaction whose fields have been PROVED to be the preimage
+    /// of the hash about to be signed. Drawn only after that proof: the
+    /// alternative is `show_typed_hashes`, which promises nothing.
+    pub fn show_safe_tx(&mut self, tx: &eita_screens::SafeTxSummary, dev_key: bool) {
+        let _ = eita_screens::draw_safe_tx(&mut self.frame, tx, dev_key);
+        self.show(true);
+    }
+
     /// A signing request whose fields the device has not decoded.
     pub fn show_blind_tx(&mut self, hash: &str, byte_len: usize, dev_key: bool) {
         let _ = eita_screens::draw_blind_tx(&mut self.frame, hash, byte_len, dev_key);

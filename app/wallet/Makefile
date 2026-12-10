@@ -33,10 +33,10 @@ SECP_RV32_DEFS := -DENABLE_MODULE_RECOVERY=1 -DUSE_FORCE_WIDEMUL_INT64=1 \
 
 BUILD := build
 
-.PHONY: test sha512 bip32 sign wallet selftest txsign txdecode eip712 rv32 all clean
+.PHONY: test sha512 bip32 sign wallet selftest txsign txdecode eip712 safetx rv32 all clean
 all: test
 
-test: sha512 bip32 sign wallet selftest txsign txdecode eip712
+test: sha512 bip32 sign wallet selftest txsign txdecode eip712 safetx
 
 ## SHA-512 and HMAC: FIPS 180-4 and RFC 4231 vectors, then every message
 ## length 0..256 against Python's hashlib (an independent implementation),
@@ -127,6 +127,21 @@ eip712: $(BUILD)/test_eip712
 
 $(BUILD)/test_eip712: eip712.c test_eip712.c eip712.h | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ eip712.c test_eip712.c $(LEANC)/keccak.c
+
+## The out-of-band SafeTx preimage, against hashes a DEPLOYED Safe produced.
+## The oracle is `getTransactionHash` on a real v1.3.0 Safe read through
+## eth_call -- the contract that will accept or reject the signature -- and
+## not a second EIP-712 implementation of our own. Archived Safe transactions
+## would have been the obvious vectors and are the wrong ones: real Safes
+## leave safeTxGas, baseGas, gasPrice, gasToken and refundReceiver at zero
+## almost without exception, so they exercise half the fields and pass an
+## encoder that transposes the rest.
+safetx: $(BUILD)/test_safetx
+	$(BUILD)/test_safetx
+
+$(BUILD)/test_safetx: safetx.c eip712.c test_safetx.c safetx.h safetx_vectors.h | $(BUILD)
+	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ safetx.c eip712.c test_safetx.c \
+	  $(LEANC)/keccak.c
 
 ## ...and the same sources for the board, which is a different ABI (ILP32) and
 ## a different libsecp256k1 configuration. Compile-only: correctness is the
