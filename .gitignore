@@ -7,3 +7,4 @@ build/
 .DS_Store
 app/host/build/
 screens/target/
+__pycache__/
