@@ -1,0 +1,121 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>eita — typed data probe</title>
+<style>
+  body { font: 14px/1.5 ui-monospace, Menlo, monospace; max-width: 60rem;
+         margin: 2rem auto; padding: 0 1rem; background: #111; color: #ddd; }
+  button { font: inherit; padding: .4rem .9rem; margin-right: .5rem; }
+  textarea { width: 100%; height: 22rem; font: inherit; background: #000;
+             color: #9f9; border: 1px solid #444; }
+  pre { background: #000; border: 1px solid #444; padding: .6rem;
+        white-space: pre-wrap; word-break: break-all; }
+  .k { color: #888; }
+</style>
+
+<h2>Typed-data probe</h2>
+
+<p class=k>Asks the injected wallet for an <code>eth_signTypedData_v4</code>
+signature over a Safe <code>SafeTx</code> struct. No Safe is involved and
+nothing is deployed or broadcast: the point is the APDU trace the device
+sees, not the signature.</p>
+
+<p>
+  <button id=connect>Connect</button>
+  <button id=sign disabled>Sign typed data</button>
+  <button id=hash disabled>Show expected hashes</button>
+</p>
+
+<pre id=who>not connected</pre>
+
+<textarea id=payload spellcheck=false></textarea>
+
+<pre id=out></pre>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let account = null;
+
+// A SafeTx, shaped exactly as Safe{Wallet} would send one. `verifyingContract`
+// is a placeholder Safe address -- the signature is meaningless on chain,
+// which is the point: this probes the wallet-to-device path, nothing else.
+//
+// EIP712Domain is declared explicitly. MetaMask's keyring derives it when a
+// payload omits it, and a derived one is a different struct from a declared
+// one, so leaving it out would change what we are measuring.
+const SAFE_TX = {
+  types: {
+    EIP712Domain: [
+      { name: "chainId", type: "uint256" },
+      { name: "verifyingContract", type: "address" }
+    ],
+    SafeTx: [
+      { name: "to", type: "address" },
+      { name: "value", type: "uint256" },
+      { name: "data", type: "bytes" },
+      { name: "operation", type: "uint8" },
+      { name: "safeTxGas", type: "uint256" },
+      { name: "baseGas", type: "uint256" },
+      { name: "gasPrice", type: "uint256" },
+      { name: "gasToken", type: "address" },
+      { name: "refundReceiver", type: "address" },
+      { name: "nonce", type: "uint256" }
+    ]
+  },
+  primaryType: "SafeTx",
+  domain: {
+    chainId: 11155111,
+    verifyingContract: "0x8CF60B289f8d31F737049B590b5E4285Ff0Bd1D1"
+  },
+  message: {
+    to: "0x1111111111111111111111111111111111111111",
+    value: "1000000000000000000",
+    data: "0x",
+    operation: 0,
+    safeTxGas: "0",
+    baseGas: "0",
+    gasPrice: "0",
+    gasToken: "0x0000000000000000000000000000000000000000",
+    refundReceiver: "0x0000000000000000000000000000000000000000",
+    nonce: "0"
+  }
+};
+
+$("payload").value = JSON.stringify(SAFE_TX, null, 2);
+
+function log(s) { $("out").textContent = s; }
+
+$("connect").onclick = async () => {
+  if (!window.ethereum) { log("no injected wallet on this page"); return; }
+  try {
+    const accs = await window.ethereum.request({ method: "eth_requestAccounts" });
+    account = accs[0];
+    const chain = await window.ethereum.request({ method: "eth_chainId" });
+    $("who").textContent = account + "   chainId " + parseInt(chain, 16);
+    $("sign").disabled = false;
+    $("hash").disabled = false;
+  } catch (e) { log("connect failed: " + (e && e.message ? e.message : e)); }
+};
+
+$("sign").onclick = async () => {
+  log("waiting for the wallet...");
+  try {
+    const sig = await window.ethereum.request({
+      method: "eth_signTypedData_v4",
+      params: [account, $("payload").value]
+    });
+    log("signature\n" + sig);
+  } catch (e) {
+    // The error is as interesting as the signature: a status word coming back
+    // from the device usually arrives in here.
+    log("refused or failed\n" + JSON.stringify(e, Object.getOwnPropertyNames(e), 2));
+  }
+};
+
+// The two values the device would be asked to sign in the legacy path, so the
+// log can be matched against them without guessing.
+$("hash").onclick = () => {
+  log("The device's log prints the domain separator and struct hash it\n" +
+      "receives. Compare them with what a Safe would compute for this\n" +
+      "payload; eita-dabao/app/wallet/test_safetx.c has the same struct.");
+};
+</script>

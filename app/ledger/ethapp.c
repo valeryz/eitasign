@@ -115,15 +115,18 @@ uint64_t eth_v_for_tx(uint8_t recid, uint64_t chain_id, uint8_t type) {
 
 /* "Which app is running?" — the dashboard probe.
  *
- * UNVERIFIED LAYOUT. Ledger's own sources for this are not reachable (the
- * file that implements it 404s at every URL tried), so the response below is
- * the conventional one: a format byte, then the application name and version
- * as length-prefixed ASCII, then a length-prefixed flags field.
+ * VERIFIED against @ledgerhq/device-management-kit's GetAppAndVersionCommand,
+ * which is what both MetaMask and Safe now use to talk to this device. Its
+ * parser reads: a format byte that must be 1, then name and version as
+ * length-prefixed ASCII, then an OPTIONAL length-prefixed flags field — it
+ * stops cleanly if nothing follows the version. The layout below matches.
  *
- * It is marked rather than asserted because getting it wrong is not subtle:
- * the host either accepts the device or keeps asking the user to unlock it.
- * `ethapp_handle` logs every APDU it does not recognise, so if this is wrong
- * the device's own log says what was actually asked.
+ * This is also the command the host POLLS. The device session refresher fires
+ * every 1000 ms and gives the device 800 ms to answer (PINGER_TIMEOUT); miss
+ * that and the host decides the device is gone. Anything that blocks this
+ * loop for longer — a 2.2 s full e-paper refresh, a wait for a button —
+ * therefore looks like a disconnection, which is a property of the UI code
+ * and not of this reply.
  */
 static int cmd_app_version(uint8_t *out, size_t out_cap, size_t *out_len) {
     static const char NAME[] = "Ethereum";
