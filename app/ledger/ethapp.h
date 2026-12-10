@@ -61,6 +61,23 @@
 #define ETHAPP_P1_FIRST     0x00
 #define ETHAPP_P1_MORE      0x80
 
+/* 0x04 has THREE modes, selected by P2, and the difference is whether the
+   device signs:
+     SIGN  — chunks arrive and the last one signs. One round trip.
+     STORE — chunks arrive and the device signs NOTHING; the client expects
+             an empty success. Signing here would put a confirmation on
+             screen for a transaction the host has not asked to sign yet,
+             and the signature would be thrown away.
+     START — an empty command that signs what STORE accumulated.
+   The store/start pair exists so a client can push the transaction, send
+   whatever context it has (token names, plugins, descriptors), and only
+   then ask for a signature. Treating all three as SIGN means approving on
+   the last stored chunk and then failing START, which is exactly what it
+   looks like: it signs, and then the host reports an error. */
+#define ETHAPP_P2_TX_SIGN   0x00
+#define ETHAPP_P2_TX_STORE  0x01
+#define ETHAPP_P2_TX_START  0x02
+
 /* Status words. 0x9000 and the 0x6xxx shapes below are the ISO 7816 values
    the client recognises; only 0x9000, 0x6a80 and 0x6d00 were visible in the
    client source I read, the rest are the standard meanings. */
@@ -123,6 +140,9 @@ typedef struct {
     uint32_t path[ETHAPP_MAX_PATH];
     uint8_t  path_len;
     uint8_t  in_progress;
+    /* Set once STORE has accumulated a complete transaction, so START knows
+       there is something to sign and does not sign a partial one. */
+    uint8_t  stored;
 } EthSession;
 
 void ethapp_session_init(EthSession *s);

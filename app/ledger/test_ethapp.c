@@ -238,6 +238,91 @@ int main(void) {
         printf("  ok   one chunk: signed keccak(tx), asked once, path seen\n");
     }
 
+    /* ---- store / start -------------------------------------------------
+       0x04 has three modes in P2, and the one we implemented first is only
+       one of them. A client that STOREs the transaction, sends its context,
+       and then STARTs must not be asked to approve anything until START --
+       and the signature it gets must be over what it stored. Getting this
+       wrong looks exactly like: the device signs, and then the host says the
+       operation failed. */
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        uint8_t data[sizeof PATH + sizeof TX];
+        memcpy(data, PATH, sizeof PATH);
+        memcpy(data + sizeof PATH, TX, sizeof TX);
+
+        size_t n = build_p2(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_FIRST,
+                            ETHAPP_P2_TX_STORE, data, sizeof data);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_OK, "store -> 0x9000, got 0x%04x",
+              sw_of(out, olen));
+        CHECK(olen == 2, "store returns NO signature, got %zu bytes", olen);
+        CHECK(st.confirm_tx_calls == 0,
+              "store does not put a confirmation on screen, %d calls",
+              st.confirm_tx_calls);
+
+        n = build_p2(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_FIRST,
+                     ETHAPP_P2_TX_START, NULL, 0);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_OK, "start -> 0x9000, got 0x%04x",
+              sw_of(out, olen));
+        CHECK(olen == 67, "start returns v + r + s, got %zu", olen);
+        CHECK(st.confirm_tx_calls == 1, "asked once, at start, %d",
+              st.confirm_tx_calls);
+        uint8_t want[32];
+        eita_keccak256(TX, sizeof TX, want);
+        CHECK(memcmp(out + 1, want, 32) == 0,
+              "start signed the transaction STORE accumulated");
+        printf("  ok   store accumulates without signing; start signs it\n");
+
+        /* A second start has nothing to sign: the session was cleared. A
+           device that signed again here would produce a signature nobody
+           approved. */
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_WRONG_DATA,
+              "start with nothing stored -> 0x6a80, got 0x%04x",
+              sw_of(out, olen));
+        CHECK(st.confirm_tx_calls == 1, "and nothing was asked, %d",
+              st.confirm_tx_calls);
+        printf("  ok   start with nothing stored is refused, not re-signed\n");
+    }
+
+    /* A store that is only partly delivered must not be signable by start. */
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        uint8_t first[sizeof PATH + 20];
+        memcpy(first, PATH, sizeof PATH);
+        memcpy(first + sizeof PATH, TX, 20);
+        size_t n = build_p2(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_FIRST,
+                            ETHAPP_P2_TX_STORE, first, sizeof first);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_OK && olen == 2, "partial store accepted");
+
+        n = build_p2(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_FIRST,
+                     ETHAPP_P2_TX_START, NULL, 0);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_WRONG_DATA,
+              "start on a partial transaction -> 0x6a80, got 0x%04x",
+              sw_of(out, olen));
+        CHECK(st.confirm_tx_calls == 0, "and nothing was shown");
+        printf("  ok   a half-delivered transaction cannot be started\n");
+    }
+
+    /* An unknown mode is refused rather than taken for a signing request. */
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        uint8_t data[sizeof PATH + sizeof TX];
+        memcpy(data, PATH, sizeof PATH);
+        memcpy(data + sizeof PATH, TX, sizeof TX);
+        size_t n = build_p2(apdu, ETHAPP_INS_SIGN_TX, ETHAPP_P1_FIRST,
+                            0x7f, data, sizeof data);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_WRONG_DATA,
+              "an unknown P2 -> 0x6a80, got 0x%04x", sw_of(out, olen));
+        CHECK(st.confirm_tx_calls == 0, "and nothing was signed");
+        printf("  ok   an unknown transaction mode is refused\n");
+    }
+
     /* ---- chunked ------------------------------------------------------- */
     {
         hooks_init(&h, &st); ethapp_session_init(&sess);

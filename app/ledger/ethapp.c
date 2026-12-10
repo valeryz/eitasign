@@ -275,9 +275,53 @@ static int cmd_sign_712_hashes(const EthHooks *h,
     return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
 }
 
-static int cmd_sign_tx(EthSession *s, const EthHooks *h, uint8_t p1,
+/* Confirm and sign whatever the session holds, then clear it. Shared by the
+   one-shot SIGN path and by START, so there is one place where a signature
+   is produced and one place that asks the person first. */
+static int sign_accumulated(EthSession *s, const EthHooks *h,
+                            uint8_t *out, size_t out_cap, size_t *out_len) {
+    if (!h->confirm_tx || !h->confirm_tx(h->ctx, s->tx, s->tx_len,
+                                         s->path, s->path_len)) {
+        ethapp_session_init(s);
+        return status_only(out, out_cap, out_len, SW_DENIED);
+    }
+
+    /* The signing hash: keccak over the transaction exactly as sent. For a
+       typed transaction that includes the type byte, which is already the
+       first byte of what we hold. */
+    uint8_t hash[32];
+    eita_keccak256(s->tx, s->tx_len, hash);
+
+    uint8_t r[32], sg[32], recid = 0;
+    int rc = h->sign(h->ctx, r, sg, &recid, s->path, s->path_len, hash);
+
+    /* The chain id lives inside the transaction; deriving `v` needs it, and
+       this layer does not parse RLP fields. So report the recovery id and let
+       the caller apply eth_v_for_tx — the client recomputes `v` from the
+       chain id it already knows anyway. */
+    uint8_t body[65];
+    body[0] = recid;
+    memcpy(body + 1, r, 32);
+    memcpy(body + 33, sg, 32);
+
+    ethapp_session_init(s);
+    if (rc != 0) return status_only(out, out_cap, out_len, SW_DEVICE_FAILURE);
+    return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
+}
+
+static int cmd_sign_tx(EthSession *s, const EthHooks *h, uint8_t p1, uint8_t p2,
                        const uint8_t *data, size_t dlen,
                        uint8_t *out, size_t out_cap, size_t *out_len) {
+    /* START carries no transaction: it signs what STORE left behind. */
+    if (p2 == ETHAPP_P2_TX_START) {
+        if (!s->stored || s->tx_len == 0)
+            return status_only(out, out_cap, out_len, SW_WRONG_DATA);
+        return sign_accumulated(s, h, out, out_cap, out_len);
+    }
+
+    if (p2 != ETHAPP_P2_TX_SIGN && p2 != ETHAPP_P2_TX_STORE)
+        return status_only(out, out_cap, out_len, SW_WRONG_DATA);
+
     if (p1 == ETHAPP_P1_FIRST) {
         ethapp_session_init(s);
         size_t used = 0;
@@ -314,35 +358,18 @@ static int cmd_sign_tx(EthSession *s, const EthHooks *h, uint8_t p1,
         return status_only(out, out_cap, out_len, SW_OK);
     }
 
-    /* Complete. Ask the human — this is where the engine simulates and the
-       screen shows the effect. */
-    if (!h->confirm_tx || !h->confirm_tx(h->ctx, s->tx, s->tx_len,
-                                         s->path, s->path_len)) {
-        ethapp_session_init(s);
-        return status_only(out, out_cap, out_len, SW_DENIED);
+    if (p2 == ETHAPP_P2_TX_STORE) {
+        /* Complete, and NOT to be signed. The client will send context and
+           then START. Nothing goes on screen here: a confirmation for a
+           signature nobody asked for teaches a person to approve screens
+           that do not correspond to anything. */
+        s->stored = 1;
+        return status_only(out, out_cap, out_len, SW_OK);
     }
 
-    /* The signing hash: keccak over the transaction exactly as sent. For a
-       typed transaction that includes the type byte, which is already the
-       first byte of what we hold. */
-    uint8_t hash[32];
-    eita_keccak256(s->tx, s->tx_len, hash);
-
-    uint8_t r[32], sg[32], recid = 0;
-    int rc = h->sign(h->ctx, r, sg, &recid, s->path, s->path_len, hash);
-
-    /* The chain id lives inside the transaction; deriving `v` needs it, and
-       this layer does not parse RLP fields. So report the recovery id and let
-       the caller apply eth_v_for_tx — the client recomputes `v` from the
-       chain id it already knows anyway. */
-    uint8_t body[65];
-    body[0] = recid;
-    memcpy(body + 1, r, 32);
-    memcpy(body + 33, sg, 32);
-
-    ethapp_session_init(s);
-    if (rc != 0) return status_only(out, out_cap, out_len, SW_DEVICE_FAILURE);
-    return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
+    /* Complete. Ask the human — this is where the engine simulates and the
+       screen shows the effect. */
+    return sign_accumulated(s, h, out, out_cap, out_len);
 }
 
 int ethapp_handle(EthSession *s, const EthHooks *h,
@@ -379,7 +406,7 @@ int ethapp_handle(EthSession *s, const EthHooks *h,
     case ETHAPP_INS_GET_ADDRESS:
         return cmd_get_address(h, p1, apdu[3], data, dlen, out, out_cap, out_len);
     case ETHAPP_INS_SIGN_TX:
-        return cmd_sign_tx(s, h, p1, data, dlen, out, out_cap, out_len);
+        return cmd_sign_tx(s, h, p1, apdu[3], data, dlen, out, out_cap, out_len);
     case ETHAPP_INS_SIGN_712:
         /* The variant is in P2, not P1 -- P1 is always zero here. Ledger's
            own client builds this APDU as
