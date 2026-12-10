@@ -200,7 +200,7 @@ fn serve_host() {
         }
     };
 
-    let panel = match panel::Panel::boxed() {
+    let panel = match panel::PanelLink::spawn() {
         Ok(p) => p,
         Err(e) => {
             // No screen means no informed consent, and signing without it is

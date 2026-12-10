@@ -13,7 +13,7 @@
 use core::ffi::c_void;
 use std::time::Duration;
 
-use crate::{buttons, panel::Panel, wallet};
+use crate::{buttons, panel::PanelLink, wallet};
 
 /// Mirrors `EthHooks` in app/ledger/ethapp.h. Field order and types must match
 /// exactly; this is the one place where a mismatch is silent on a 64-bit host
@@ -86,7 +86,7 @@ struct Ctx {
     /// confirmation, and deriving it per request would be work inside the
     /// window where the host is waiting.
     account: String,
-    panel: Box<Panel>,
+    panel: PanelLink,
     buttons: std::sync::mpsc::Receiver<buttons::Decision>,
     dev_key: bool,
     /// A `SafeTx` preimage offered by a host-side helper on the side
@@ -126,8 +126,26 @@ impl Ctx {
     /// So: short waits on the buttons, and between them, answer anything the
     /// host asks that can be answered without touching the request under
     /// confirmation. That is the heartbeat and nothing else — see `pump`.
+    /// Wait until the last screen is on glass, ANSWERING THE HOST meanwhile.
+    ///
+    /// There is one framebuffer, so a new screen cannot be drawn while the
+    /// previous refresh is in flight. Waiting is therefore unavoidable — but
+    /// waiting silently is what cost the session. This spends the wait in
+    /// `pump`, so the host's heartbeat is answered throughout.
+    fn await_panel(&mut self) {
+        while !self.panel.reclaim() {
+            self.pump();
+        }
+    }
+
     fn decide(&mut self) -> buttons::Decision {
         use std::sync::mpsc::RecvTimeoutError;
+        // The screen must be ON GLASS before a press can mean anything, and
+        // presses made before it appeared refer to whatever was showing
+        // then. Treating those as consent would let a stray press approve a
+        // transaction the person never saw.
+        self.await_panel();
+        while self.buttons.try_recv().is_ok() {}
         loop {
             match self.buttons.recv_timeout(Duration::from_millis(120)) {
                 Ok(d) => return d,
@@ -302,7 +320,8 @@ extern "C" fn hook_sign(ctx: *mut c_void, out_r: *mut u8, out_s: *mut u8,
             log_hex("sig-r", &sig.r);
             log_hex("sig-s", &sig.s);
             log::info!("ledger: path {}", wallet::format_path(path_slice(path, n)));
-            c.panel.show_outcome(
+            c.await_panel();
+        c.panel.show_outcome(
                 eita_screens::Outcome::Signed,
                 "The host now has the signature\nand can broadcast it.",
             );
@@ -310,7 +329,8 @@ extern "C" fn hook_sign(ctx: *mut c_void, out_r: *mut u8, out_s: *mut u8,
         }
         Err(e) => {
             log::error!("ledger: signing failed: {e:?}");
-            c.panel.show_outcome(
+            c.await_panel();
+        c.panel.show_outcome(
                 eita_screens::Outcome::Rejected,
                 "The device could not sign.\nNothing was returned to the host.",
             );
@@ -326,6 +346,7 @@ extern "C" fn hook_confirm_address(ctx: *mut c_void, addr: *const u8) -> i32 {
         .expect("20 bytes");
     let text = wallet::format_address(&a);
     log::info!("ledger: host asks to show {text}");
+    c.await_panel();
     c.panel.show_address(&text, c.dev_key);
     let approved = matches!(c.decide(), buttons::Decision::Approved);
     log::info!("ledger: address {}", if approved { "approved" } else { "rejected" });
@@ -368,6 +389,9 @@ fn try_safe_tx(c: &mut Ctx, domain: &[u8; 32], hash_struct: &[u8; 32]) -> bool {
 
     let value = wallet::format_ether(&view.value, 18);
     let call = view.selector_text();
+    // Before the summary, which borrows `c.account`: waiting needs all of
+    // `c`, and the screen call needs only `c.panel`.
+    c.await_panel();
     let summary = eita_screens::SafeTxSummary {
         safe: &wallet::format_address(&view.safe),
         from: &c.account,
@@ -457,11 +481,13 @@ extern "C" fn hook_confirm_typed_hashes(ctx: *mut c_void, domain: *const u8,
     log::info!("ledger: typed data, hashes only: domain {} struct {}",
                hex32(d), hex32(h));
     if !try_safe_tx(c, &da, &ha) {
+        c.await_panel();
         c.panel.show_typed_hashes(&hex32(d), &hex32(h), c.dev_key);
     }
     let approved = matches!(c.decide(), buttons::Decision::Approved);
     log::info!("ledger: typed data {}", if approved { "approved" } else { "rejected" });
     if !approved {
+        c.await_panel();
         c.panel.show_outcome(
             eita_screens::Outcome::Rejected,
             "You rejected this message.\nNothing was signed.",
@@ -500,6 +526,8 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                 view.chain_id, view.nonce, view.gas_limit, to, value
             );
 
+            // Before the summary, for the reason given on the SafeTx one.
+            c.await_panel();
             let tx = eita_screens::TxSummary {
                 from: &c.account,
                 to: if view.has_to != 0 { Some(&to) } else { None },
@@ -538,6 +566,7 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                 hex.push(core::char::from_digit((b >> 4) as u32, 16).unwrap());
                 hex.push(core::char::from_digit((b & 0xf) as u32, 16).unwrap());
             }
+            c.await_panel();
             c.panel.show_blind_tx(&hex, len, c.dev_key);
         }
     }
@@ -545,6 +574,7 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
     let approved = matches!(c.decide(), buttons::Decision::Approved);
     log::info!("ledger: transaction {}", if approved { "approved" } else { "rejected" });
     if !approved {
+        c.await_panel();
         c.panel.show_outcome(
             eita_screens::Outcome::Rejected,
             "You rejected this transaction.\nThe host was told, and nothing\nwas signed.",
@@ -554,7 +584,7 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
 }
 
 /// Serve the USB link. Never returns while the device is up.
-pub fn serve(seed: wallet::Seed, panel: Box<Panel>,
+pub fn serve(seed: wallet::Seed, panel: PanelLink,
              buttons: std::sync::mpsc::Receiver<buttons::Decision>,
              dev_key: bool) {
     let usb = usb_bao1x::UsbHid::new();
