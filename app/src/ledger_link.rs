@@ -298,6 +298,10 @@ extern "C" fn hook_sign(ctx: *mut c_void, out_r: *mut u8, out_s: *mut u8,
             // sits on the request, leaving no way to tell a completed signing
             // from one that silently failed.
             log::info!("ledger: signed (recid {})", sig.recid);
+            log_hex("signed-hash", &h);
+            log_hex("sig-r", &sig.r);
+            log_hex("sig-s", &sig.s);
+            log::info!("ledger: path {}", wallet::format_path(path_slice(path, n)));
             c.panel.show_outcome(
                 eita_screens::Outcome::Signed,
                 "The host now has the signature\nand can broadcast it.",
@@ -421,6 +425,25 @@ fn alloc_ether(value: &str) -> String {
     s
 }
 
+/// Dump bytes as hex over several log lines.
+///
+/// For getting a transaction OFF the device and into a script. When the host
+/// takes a signature and then fails without broadcasting, the only way to
+/// tell whose fault it is, is to check the signature against the bytes
+/// independently — and that needs both, exactly.
+fn log_hex(label: &str, bytes: &[u8]) {
+    const PER_LINE: usize = 32;
+    log::info!("ledger: {label} ({} bytes)", bytes.len());
+    for (i, chunk) in bytes.chunks(PER_LINE).enumerate() {
+        let mut line = String::with_capacity(PER_LINE * 2);
+        for b in chunk {
+            line.push(core::char::from_digit((b >> 4) as u32, 16).unwrap());
+            line.push(core::char::from_digit((b & 0xf) as u32, 16).unwrap());
+        }
+        log::info!("ledger: {label}[{:04}] {line}", i * PER_LINE);
+    }
+}
+
 extern "C" fn hook_confirm_typed_hashes(ctx: *mut c_void, domain: *const u8,
                                         hash_struct: *const u8,
                                         _path: *const u32, _n: u32) -> i32 {
@@ -452,6 +475,7 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
     let c = unsafe { &mut *(ctx as *mut Ctx) };
     let bytes = unsafe { core::slice::from_raw_parts(raw, len) };
     log::info!("ledger: host asks to sign {len} bytes");
+    log_hex("tx", bytes);
 
     // Decode, and only show fields whose reading was proved by re-encoding to
     // the bytes that arrived. A decode that cannot be proved shows nothing
