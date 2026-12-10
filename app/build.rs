@@ -144,6 +144,35 @@ fn build_wallet(engine: &PathBuf, c: &PathBuf, lean_c: &PathBuf) {
     // answering a host with a stale object file, and the fix looked like it
     // had failed. A list that has to be extended whenever a file is added is
     // a list that will be wrong again, so the directories are walked.
+    // A marker the running image prints at boot.
+    //
+    // "Did that flash take?" is otherwise unanswerable, and getting it wrong
+    // has cost hours twice: once packaging a stale ELF after a failed build,
+    // once reading the USB product name — which lives in the KERNEL image —
+    // as evidence about which application was on the board. A line the app
+    // itself prints is evidence about the app and nothing else.
+    //
+    // It is the commit plus whether the tree was dirty, not a timestamp: two
+    // builds of the same source should be the same marker, and a timestamp
+    // would say "fresh" about an image that is identical to the old one.
+    let build = std::process::Command::new("git")
+        .args(["describe", "--always", "--dirty", "--abbrev=12"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| String::from("unknown"));
+    println!("cargo:rustc-env=EITA_BUILD={build}");
+    // So a commit changes the marker. Not a guarantee — a build.rs that does
+    // not rerun prints the previous commit — but the source edits below are
+    // what usually move first, and they do force a rerun.
+    for p in [".git/HEAD", ".git/index"] {
+        let p = PathBuf::from("..").join(p);
+        if p.exists() {
+            println!("cargo:rerun-if-changed={}", p.display());
+        }
+    }
+
     for dir in ["wallet", "ledger", "host"] {
         let d = PathBuf::from(dir);
         let entries = match std::fs::read_dir(&d) {

@@ -132,6 +132,7 @@ fn main() {
     log_server::init_wait().unwrap();
     log::set_max_level(log::LevelFilter::Info);
 
+    log::info!("eita: build {}", env!("EITA_BUILD"));
     log::info!("eita: rv32 engine self-test starting");
     let mut gas: u64 = 0;
     let mask = unsafe { eita_selftest(&mut gas) };
