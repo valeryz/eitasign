@@ -40,6 +40,19 @@
 #define ETHAPP_INS_SIGN_TX      0x04
 #define ETHAPP_INS_GET_CONFIG   0x06
 #define ETHAPP_INS_SIGN_MSG     0x08
+/* EIP-712. 0x0C is the one a host reaches for first: it sends only the two
+   32-byte hashes and asks for a signature, which is blind signing by
+   construction — there is nothing to display. 0x1A and 0x1C stream the struct
+   definitions and values for a device that can hash them itself; this device
+   can (eip712.h), so whether a host uses them is worth knowing, and they are
+   logged if they arrive. */
+#define ETHAPP_INS_SIGN_712      0x0c
+#define ETHAPP_INS_712_STRUCT_DEF  0x1a
+#define ETHAPP_INS_712_STRUCT_IMPL 0x1c
+
+/* P1 for 0x0C. */
+#define ETHAPP_P1_712_HASHES    0x00
+#define ETHAPP_P1_712_FULL      0x01
 
 /* P1 for SIGN_TRANSACTION. */
 #define ETHAPP_P1_FIRST     0x00
@@ -80,6 +93,14 @@ typedef struct {
        approve. Called only when the host sets P1=0x01, which is what MetaMask
        does when a human is adding an account. */
     int (*confirm_address)(void *ctx, const uint8_t addr[20]);
+
+    /* Ask the user to approve signing typed data given only its two hashes.
+       Return non-zero to approve. The device cannot say what the message
+       means here — see ETHAPP_INS_SIGN_712 — so this hook's screen has to be
+       honest about that rather than dress two hashes up as a summary. */
+    int (*confirm_typed_hashes)(void *ctx, const uint8_t domain[32],
+                                const uint8_t hash_struct[32],
+                                const uint32_t *path, uint32_t n);
 
     /* Ask the user to approve signing. `raw` is the complete transaction as
        the host sent it. Return non-zero to approve.

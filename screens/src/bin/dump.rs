@@ -6,7 +6,7 @@
 //! warning band that does not stand out, an address that wraps mid-digit —
 //! are obvious in an image and invisible in an assertion.
 
-use eita_screens::{host::Canvas, model::*, draw_confirm, draw_safe_tx, HEIGHT, WIDTH};
+use eita_screens::{host::Canvas, model::*, draw_confirm, draw_safe_tx, draw_typed_hashes, HEIGHT, WIDTH};
 
 fn write(dir: &str, name: &str, tx: &TxSummary, dev_key: bool) {
     let mut c = Canvas::new(WIDTH, HEIGHT);
@@ -71,6 +71,17 @@ fn main() {
         nonce: "43",
         effect: Effect::Unsimulated { why: "no witness for this transaction" },
     }, true);
+
+    // Typed data with only its hashes: what a host sends today.
+    {
+        let mut c = Canvas::new(WIDTH, HEIGHT);
+        draw_typed_hashes(&mut c,
+            "0x1b3b9b1a7e2f6a8d4c5e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
+            "0xc52c0ee5d84264471806290a3f2c4cecfc5490626bf912d01f240d7a274b371e",
+            true).unwrap();
+        std::fs::write(format!("{dir}/12-typed-hashes.pgm"), c.to_pgm()).unwrap();
+        println!("{dir}/12-typed-hashes.pgm  ({} px inked)", c.inked());
+    }
 
     // A plain transfer, simulated: the case the device is for.
     write(&dir, "01-transfer-simulated", &TxSummary {

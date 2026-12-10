@@ -24,6 +24,8 @@ struct EthHooks {
     pubkey: extern "C" fn(*mut c_void, *mut u8, *const u32, u32) -> i32,
     pubkey_chain: extern "C" fn(*mut c_void, *mut u8, *mut u8, *const u32, u32) -> i32,
     confirm_address: extern "C" fn(*mut c_void, *const u8) -> i32,
+    confirm_typed_hashes: extern "C" fn(*mut c_void, *const u8, *const u8,
+                                        *const u32, u32) -> i32,
     confirm_tx: extern "C" fn(*mut c_void, *const u8, usize, *const u32, u32) -> i32,
     ctx: *mut c_void,
 }
@@ -215,6 +217,37 @@ extern "C" fn hook_confirm_address(ctx: *mut c_void, addr: *const u8) -> i32 {
     approved as i32
 }
 
+/// Hex for a 32-byte hash, 0x-prefixed.
+fn hex32(b: &[u8]) -> String {
+    let mut s = String::with_capacity(66);
+    s.push_str("0x");
+    for x in b {
+        s.push(core::char::from_digit((x >> 4) as u32, 16).unwrap());
+        s.push(core::char::from_digit((x & 0xf) as u32, 16).unwrap());
+    }
+    s
+}
+
+extern "C" fn hook_confirm_typed_hashes(ctx: *mut c_void, domain: *const u8,
+                                        hash_struct: *const u8,
+                                        _path: *const u32, _n: u32) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    let d = unsafe { core::slice::from_raw_parts(domain, 32) };
+    let h = unsafe { core::slice::from_raw_parts(hash_struct, 32) };
+    log::info!("ledger: typed data, hashes only: domain {} struct {}",
+               hex32(d), hex32(h));
+    c.panel.show_typed_hashes(&hex32(d), &hex32(h), c.dev_key);
+    let approved = matches!(c.buttons.recv(), Ok(buttons::Decision::Approved));
+    log::info!("ledger: typed data {}", if approved { "approved" } else { "rejected" });
+    if !approved {
+        c.panel.show_outcome(
+            eita_screens::Outcome::Rejected,
+            "You rejected this message.\nNothing was signed.",
+        );
+    }
+    approved as i32
+}
+
 extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                               _path: *const u32, _n: u32) -> i32 {
     let c = unsafe { &mut *(ctx as *mut Ctx) };
@@ -309,6 +342,7 @@ pub fn serve(seed: wallet::Seed, panel: Box<Panel>,
         pubkey: hook_pubkey,
         pubkey_chain: hook_pubkey_chain,
         confirm_address: hook_confirm_address,
+        confirm_typed_hashes: hook_confirm_typed_hashes,
         confirm_tx: hook_confirm_tx,
         ctx: &mut ctx as *mut Ctx as *mut c_void,
     };

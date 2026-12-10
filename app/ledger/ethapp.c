@@ -3,6 +3,9 @@
 #include <string.h>
 
 void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
+/* eip712.h — the 0x19 0x01 ‖ domain ‖ struct hash. */
+void eip712_signing_hash(uint8_t out[32], const uint8_t domain[32],
+                         const uint8_t hash_struct[32]);
 
 /* Supplied by the firmware: records an APDU this file does not answer, so an
    unknown host probe shows up in the device log instead of as an unexplained
@@ -215,6 +218,56 @@ static int cmd_get_address(const EthHooks *h, uint8_t p1, uint8_t p2,
     return reply(out, out_cap, out_len, body, n_body, SW_OK);
 }
 
+/* EIP-712 from its two hashes.
+ *
+ * The host sends the derivation path, then domainSeparator and hashStruct.
+ * Those are all it sends: the device receives no field, no type and no
+ * value, so it CANNOT say what is being signed. That is a property of this
+ * command, not a shortcoming of this implementation, and the only honest
+ * response is a screen that says so and shows the hashes.
+ *
+ * It is supported because refusing it means refusing every typed-data
+ * signature a host asks for this way — including every Safe transaction —
+ * and a wallet that cannot sign is not safer, it is unused. The device warns;
+ * the person decides.
+ */
+static int cmd_sign_712_hashes(const EthHooks *h,
+                               const uint8_t *data, size_t dlen,
+                               uint8_t *out, size_t out_cap, size_t *out_len) {
+    uint32_t path[ETHAPP_MAX_PATH];
+    uint8_t n = 0;
+    size_t used = 0;
+    if (parse_path(data, dlen, path, &n, &used) != 0)
+        return status_only(out, out_cap, out_len, SW_WRONG_DATA);
+    data += used;
+    dlen -= used;
+
+    if (dlen != 64)
+        return status_only(out, out_cap, out_len, SW_WRONG_LENGTH);
+
+    const uint8_t *domain = data;
+    const uint8_t *hs = data + 32;
+
+    if (!h->confirm_typed_hashes ||
+        !h->confirm_typed_hashes(h->ctx, domain, hs, path, n))
+        return status_only(out, out_cap, out_len, SW_DENIED);
+
+    uint8_t hash[32];
+    eip712_signing_hash(hash, domain, hs);
+
+    uint8_t r[32], sg[32], recid = 0;
+    if (h->sign(h->ctx, r, sg, &recid, path, n, hash) != 0)
+        return status_only(out, out_cap, out_len, SW_DEVICE_FAILURE);
+
+    /* Same shape as a transaction signature: v, r, s. For a message `v` is
+       the parity plus 27, which is what a host expects here. */
+    uint8_t body[65];
+    body[0] = (uint8_t)(recid + 27);
+    memcpy(body + 1, r, 32);
+    memcpy(body + 33, sg, 32);
+    return reply(out, out_cap, out_len, body, sizeof body, SW_OK);
+}
+
 static int cmd_sign_tx(EthSession *s, const EthHooks *h, uint8_t p1,
                        const uint8_t *data, size_t dlen,
                        uint8_t *out, size_t out_cap, size_t *out_len) {
@@ -320,6 +373,23 @@ int ethapp_handle(EthSession *s, const EthHooks *h,
         return cmd_get_address(h, p1, apdu[3], data, dlen, out, out_cap, out_len);
     case ETHAPP_INS_SIGN_TX:
         return cmd_sign_tx(s, h, p1, data, dlen, out, out_cap, out_len);
+    case ETHAPP_INS_SIGN_712:
+        if (p1 == ETHAPP_P1_712_HASHES)
+            return cmd_sign_712_hashes(h, data, dlen, out, out_cap, out_len);
+        /* P1=0x01 is the full-display variant, which needs the struct to
+           have been streamed first. Logged and refused rather than answered
+           with a signature over something unexamined. */
+        ethapp_log_unhandled(cla, ins, p1, apdu[3]);
+        return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
+    case ETHAPP_INS_712_STRUCT_DEF:
+    case ETHAPP_INS_712_STRUCT_IMPL:
+        /* The streaming protocol. Refused for now, but LOGGED: whether a host
+           uses it, and with what parameters, is the thing to learn before
+           implementing it — the published description of these commands is
+           not reachable, and every previous guess about this protocol has
+           been settled by watching rather than reading. */
+        ethapp_log_unhandled(cla, ins, p1, apdu[3]);
+        return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
     default:
         ethapp_log_unhandled(cla, ins, p1, apdu[3]);
         /* SIGN_PERSONAL_MESSAGE (0x08) is deliberately not here yet: signing

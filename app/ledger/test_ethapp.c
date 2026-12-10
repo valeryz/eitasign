@@ -89,6 +89,12 @@ static int s_pubkey_chain(void *ctx, uint8_t out_pub[65], uint8_t out_chain[32],
     return 0;
 }
 
+static int s_confirm_typed(void *ctx, const uint8_t domain[32],
+                           const uint8_t hs[32], const uint32_t *path, uint32_t n) {
+    (void)domain; (void)hs; (void)path; (void)n;
+    return ((struct Stub *)ctx)->approve_tx;
+}
+
 static void hooks_init(EthHooks *h, struct Stub *st) {
     memset(st, 0, sizeof *st);
     st->approve_address = 1;
@@ -98,6 +104,7 @@ static void hooks_init(EthHooks *h, struct Stub *st) {
     h->pubkey_chain = s_pubkey_chain;
     h->sign = s_sign;
     h->confirm_address = s_confirm_address;
+    h->confirm_typed_hashes = s_confirm_typed;
     h->confirm_tx = s_confirm_tx;
     h->ctx = st;
 }
@@ -357,6 +364,60 @@ int main(void) {
         ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
         CHECK(olen == 1 + 65 + 1 + 40 + 2, "P2=0 omits it, got %zu", olen);
         printf("  ok   P2=0 omits it\n");
+    }
+
+    /* ---- EIP-712 from hashes ------------------------------------------- */
+    printf("typed data, hashes only:\n");
+    {
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        uint8_t data[sizeof PATH + 64];
+        memcpy(data, PATH, sizeof PATH);
+        memset(data + sizeof PATH, 0xd0, 32);       /* domain separator */
+        memset(data + sizeof PATH + 32, 0x5a, 32);  /* hashStruct */
+        size_t n = build(apdu, ETHAPP_INS_SIGN_712, ETHAPP_P1_712_HASHES,
+                         data, sizeof data);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_OK, "0x9000, got 0x%04x", sw_of(out, olen));
+        CHECK(olen == 65 + 2, "v + r + s, got %zu", olen);
+        /* `v` for a message is the parity plus 27, not a transaction's form. */
+        CHECK(out[0] == 27 || out[0] == 28, "v is 27/28, got %u", out[0]);
+        /* The stub returns the hash it was given as r, so this checks that
+           what was signed is keccak(0x19 0x01 || domain || struct) and not
+           one of the two hashes on its own. */
+        uint8_t pre[66], want[32];
+        pre[0] = 0x19; pre[1] = 0x01;
+        memset(pre + 2, 0xd0, 32);
+        memset(pre + 34, 0x5a, 32);
+        eita_keccak256(pre, sizeof pre, want);
+        CHECK(memcmp(out + 1, want, 32) == 0,
+              "the signed hash is the EIP-712 0x1901 hash");
+        printf("  ok   signs keccak(0x19 0x01 || domain || struct), v = 27+parity\n");
+
+        /* A refusal must not sign. */
+        st.approve_tx = 0;
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_DENIED, "refusal is 0x6985");
+        CHECK(st.sign_calls == 1, "and no second signature was made");
+        printf("  ok   a refusal returns 0x6985 and does not sign\n");
+        st.approve_tx = 1;
+
+        /* The wrong payload length must be refused, not padded or truncated:
+           these are two 32-byte hashes and anything else is a different
+           request. */
+        n = build(apdu, ETHAPP_INS_SIGN_712, ETHAPP_P1_712_HASHES,
+                  data, sizeof PATH + 63);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_WRONG_LENGTH, "63 bytes of hash -> 0x6700");
+        printf("  ok   a payload that is not exactly two hashes is refused\n");
+
+        /* The streaming commands are refused AND reported, so a host that
+           uses them shows up in the log instead of failing silently. */
+        unhandled_calls = 0;
+        n = build(apdu, 0x1a, 0x00, NULL, 0);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(unhandled_calls == 1 && last_ins == 0x1a,
+              "the struct-definition command is logged");
+        printf("  ok   the streaming commands are refused and reported\n");
     }
 
     /* ---- the RLP completeness probe ------------------------------------ */

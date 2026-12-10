@@ -29,8 +29,18 @@ static void ensure(void) {
 }
 
 
+/* Not `strlen`: the engine's freestanding <string.h> for this target supplies
+   memcpy and memset but not strlen, and the host build hid that because
+   macOS's header has it. Four lines here beats widening the shim for one
+   call. */
+static size_t cstr_len(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
 void eip712_type_hash(uint8_t out[32], const char *encoded_type) {
-    eita_keccak256((const uint8_t *)encoded_type, strlen(encoded_type), out);
+    eita_keccak256((const uint8_t *)encoded_type, cstr_len(encoded_type), out);
 }
 
 void eip712_hash_struct(uint8_t out[32], const uint8_t type_hash[32],

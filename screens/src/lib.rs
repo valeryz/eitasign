@@ -677,3 +677,61 @@ fn warnings_for_effect(effect: &Effect, dev_key: bool) -> [Option<Warning>; 4] {
     }
     out
 }
+
+/// Typed data the device was given only as two hashes.
+///
+/// The honest screen for `signEIP712HashedMessage`. The host sends the domain
+/// separator and the struct hash and nothing else — no type, no field, no
+/// value — so there is nothing to decode and nothing to show but the hashes
+/// themselves.
+///
+/// This matters more than a blind transaction, and the screen says so. A
+/// typed-data signature is OFF-CHAIN: it does not appear anywhere until
+/// someone exercises it, which may be never or may be months later. A
+/// `Permit` is an unlimited token approval; a marketplace order can sell an
+/// asset for nothing. There is no mempool to watch and no transaction to
+/// cancel.
+pub fn draw_typed_hashes<D>(d: &mut D, domain: &str, hash_struct: &str,
+                            dev_key: bool) -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    d.clear(white())?;
+    let mut y = band(d, 0, 18, "SIGN TYPED DATA")?;
+    y = band(d, y, 16, "CONTENTS NOT SENT - BLIND")?;
+    if dev_key {
+        y = band(d, y, 16, Warning::DevKey.text())?;
+    }
+    y += 6;
+
+    for line in [
+        "The host sent only two hashes,",
+        "not the message. This device",
+        "cannot show what you are signing.",
+    ] {
+        y = label_line(d, y, line)?;
+    }
+    y += 6;
+    y = rule(d, y)?;
+
+    y = label_line(d, y, "Domain separator")?;
+    y = address_block(d, y, domain)?;
+    y += 4;
+    y = label_line(d, y, "Message hash")?;
+    y = address_block(d, y, hash_struct)?;
+    y += 6;
+    y = rule(d, y)?;
+
+    // The thing that makes this worse than a blind transaction, said plainly.
+    for line in [
+        "A signature like this is",
+        "OFF-CHAIN. It can be used later,",
+        "by anyone holding it, and there",
+        "is nothing to cancel.",
+    ] {
+        y = label_line(d, y, line)?;
+    }
+
+    band(d, HEIGHT as i32 - 16, 16, "L reject      hold R sign")?;
+    Ok(())
+}

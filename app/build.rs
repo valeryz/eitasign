@@ -122,6 +122,7 @@ fn build_wallet(engine: &PathBuf, c: &PathBuf, lean_c: &PathBuf) {
         .file(wallet.join("wallet_selftest.c"))
         .file(wallet.join("txsign.c"))
         .file(wallet.join("txdecode.c"))
+        .file(wallet.join("eip712.c"))
         // The Ledger-compatible host interface: framing and commands.
         .file(PathBuf::from("ledger").join("apdu.c"))
         .file(PathBuf::from("ledger").join("ethapp.c"))

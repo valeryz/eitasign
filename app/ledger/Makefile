@@ -42,9 +42,12 @@ $(BUILD)/test_apdu: apdu.c test_apdu.c apdu.h | $(BUILD)
 ethapp: $(BUILD)/test_ethapp
 	$(BUILD)/test_ethapp
 
+# eip712.c supplies the 0x19 0x01 hash the typed-data command signs. The
+# command layer calls it rather than re-deriving it, so that what a host asks
+# to sign and what the device would compute from fields come from one place.
 $(BUILD)/test_ethapp: ethapp.c test_ethapp.c ethapp.h | $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -DEITA_NO_LEAN_WRAPPER -I$(LEANC) -o $@ \
-	  ethapp.c test_ethapp.c $(LEANC)/keccak.c
+	$(CC) $(CFLAGS) $(INC) -I../wallet -DEITA_NO_LEAN_WRAPPER -I$(LEANC) -o $@ \
+	  ethapp.c test_ethapp.c ../wallet/eip712.c $(LEANC)/keccak.c
 
 rv32: | $(BUILD)
 	$(RV32_CC) $(RV32_FLAGS) -I. -I$(EVM)/rv32/include -c apdu.c -o $(BUILD)/apdu.rv32.o

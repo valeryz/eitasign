@@ -147,6 +147,12 @@ impl Panel {
         self.show(true);
     }
 
+    /// Typed data the host sent only as hashes.
+    pub fn show_typed_hashes(&mut self, domain: &str, hash_struct: &str, dev_key: bool) {
+        let _ = eita_screens::draw_typed_hashes(&mut self.frame, domain, hash_struct, dev_key);
+        self.show(true);
+    }
+
     /// A signing request whose fields the device has not decoded.
     pub fn show_blind_tx(&mut self, hash: &str, byte_len: usize, dev_key: bool) {
         let _ = eita_screens::draw_blind_tx(&mut self.frame, hash, byte_len, dev_key);
