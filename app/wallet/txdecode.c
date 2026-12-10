@@ -107,11 +107,18 @@ const char *eita_tx_decode_reason(TxDecStatus st) {
     case TXDEC_E_ACCESS_LIST:  return "access lists are not supported";
     case TXDEC_E_TOO_BIG:      return "the call data is too large";
     case TXDEC_E_MISMATCH:     return "re-encoding did not match";
+    case TXDEC_E_ENCODE:       return "the transaction is too large to re-encode";
     default:                   return "unknown";
     }
 }
 
 TxDecStatus eita_tx_decode(const uint8_t *raw, uint32_t len, EitaTxView *view) {
+    return eita_tx_decode_ex(raw, len, view, NULL);
+}
+
+TxDecStatus eita_tx_decode_ex(const uint8_t *raw, uint32_t len,
+                              EitaTxView *view, TxDecDiag *diag) {
+    if (diag) { diag->reenc_len = 0; diag->first_diff = 0; }
     memset(view, 0, sizeof *view);
     if (len < 2 || raw[0] != WIT_TX_EIP1559) return TXDEC_E_TYPE;
 
@@ -179,8 +186,18 @@ TxDecStatus eita_tx_decode(const uint8_t *raw, uint32_t len, EitaTxView *view) {
        a length misread, a scalar taken as an address — each changes the
        encoding, so surviving this means the decode is the transaction. */
     static uint8_t scratch[TXSIGN_MAX_RAW];
-    if (wit_tx_crosscheck(&t, raw, len, scratch, sizeof scratch) != WIT_OK)
+    size_t n = 0;
+    WitStatus wst = wit_tx_sigpayload(&t, scratch, sizeof scratch, &n);
+    if (wst != WIT_OK) return TXDEC_E_ENCODE;
+    if (n != (size_t)len || memcmp(scratch, raw, n) != 0) {
+        if (diag) {
+            uint32_t i = 0, bound = (n < (size_t)len) ? (uint32_t)n : len;
+            while (i < bound && scratch[i] == raw[i]) i++;
+            diag->reenc_len = (uint32_t)n;
+            diag->first_diff = i;
+        }
         return TXDEC_E_MISMATCH;
+    }
 
     view->has_to    = t.has_to ? 1 : 0;
     view->chain_id  = t.chain_id;

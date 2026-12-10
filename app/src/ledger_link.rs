@@ -523,8 +523,13 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
             };
             c.panel.show_confirm(&tx, c.dev_key);
         }
-        Err(reason) => {
+        Err((reason, d)) => {
             log::warn!("ledger: could not read the transaction: {reason}");
+            if d.reenc_len != 0 || d.first_diff != 0 {
+                log::warn!(
+                    "ledger: re-encoded to {} bytes (host sent {}), first difference at {}",
+                    d.reenc_len, bytes.len(), d.first_diff);
+            }
             let mut h = [0u8; 32];
             unsafe { eita_keccak256(bytes.as_ptr(), bytes.len(), h.as_mut_ptr()) };
             let mut hex = String::with_capacity(66);

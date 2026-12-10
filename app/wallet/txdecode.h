@@ -12,10 +12,11 @@
  * misreading changes the encoding. So the displayed fields are not trusted
  * output, they are output with a proof attached.
  *
- * That is also why this uses `wit_tx_crosscheck` rather than its own
- * comparison: the re-encoding has to come from the encoder that produces the
- * signing payload, or the check would be against a second encoder and prove
- * only that two of them agree.
+ * That is also why the re-encoding comes from `wit_tx_sigpayload`, the same
+ * encoder that produces what is signed: a check against a second encoder
+ * written for the purpose would prove only that two of them agree.  The
+ * comparison is here rather than in `wit_tx_crosscheck` so that a failure can
+ * say WHERE the bytes diverge, which is the first thing anyone asks.
  *
  * What it refuses, rather than approximates:
  *
@@ -38,12 +39,26 @@ typedef enum {
     TXDEC_E_ACCESS_LIST,  /* a non-empty access list */
     TXDEC_E_TOO_BIG,      /* calldata over the cap */
     TXDEC_E_MISMATCH,     /* re-encoding did not reproduce the input */
+    TXDEC_E_ENCODE,       /* the encoder itself failed (no room) */
 } TxDecStatus;
+
+/* Where a re-encoding went wrong, for the log.  A mismatch is a bug in this
+   decoder or an encoding nobody here has seen, and either way the next thing
+   anyone asks is "differ where?".  Answering it costs two integers. */
+typedef struct {
+    uint32_t reenc_len;   /* length the encoder produced */
+    uint32_t first_diff;  /* first differing offset, or reenc_len if a prefix */
+} TxDecDiag;
 
 /* Decode the SIGNING PAYLOAD a host sends (`0x02 || rlp([...9 fields...])`),
    check it by re-encoding, and fill `view` with what it says. `view` is
    meaningful only on TXDEC_OK. */
 TxDecStatus eita_tx_decode(const uint8_t *raw, uint32_t len, EitaTxView *view);
+
+/* The same, filling `diag` when the cross-check fails. `diag` may be NULL,
+   and is meaningful only on TXDEC_E_MISMATCH. */
+TxDecStatus eita_tx_decode_ex(const uint8_t *raw, uint32_t len,
+                              EitaTxView *view, TxDecDiag *diag);
 
 /* A human-readable reason, for the screen. */
 const char *eita_tx_decode_reason(TxDecStatus st);

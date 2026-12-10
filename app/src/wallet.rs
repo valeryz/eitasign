@@ -352,8 +352,17 @@ pub struct TxView {
     pub has_selector: u8,
 }
 
+/// Where a re-encoding diverged. Mirrors `TxDecDiag` in `txdecode.h`.
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct TxDecDiag {
+    pub reenc_len: u32,
+    pub first_diff: u32,
+}
+
 extern "C" {
-    fn eita_tx_decode(raw: *const u8, len: u32, view: *mut TxView) -> c_int;
+    fn eita_tx_decode_ex(raw: *const u8, len: u32, view: *mut TxView,
+                         diag: *mut TxDecDiag) -> c_int;
     fn eita_tx_decode_reason(st: c_int) -> *const core::ffi::c_char;
 }
 
@@ -362,9 +371,16 @@ extern "C" {
 /// `Err` carries the reason, already in words fit for the screen. A failure
 /// here is not a decode that half-worked: nothing is displayed from a
 /// transaction whose reading could not be proved.
-pub fn decode_tx(raw: &[u8]) -> Result<TxView, &'static str> {
+/// The error also says where the re-encoding diverged. Only a mismatch fills
+/// that in; for every other refusal it reads as zeroes. The caller logs it,
+/// which is the difference between "re-encoding did not match" and a byte
+/// offset to look at.
+pub fn decode_tx(raw: &[u8]) -> Result<TxView, (&'static str, TxDecDiag)> {
     let mut v = TxView::default();
-    let rc = unsafe { eita_tx_decode(raw.as_ptr(), raw.len() as u32, &mut v) };
+    let mut d = TxDecDiag::default();
+    let rc = unsafe {
+        eita_tx_decode_ex(raw.as_ptr(), raw.len() as u32, &mut v, &mut d)
+    };
     if rc == 0 {
         return Ok(v);
     }
@@ -373,7 +389,7 @@ pub fn decode_tx(raw: &[u8]) -> Result<TxView, &'static str> {
     let reason = unsafe { core::ffi::CStr::from_ptr(p) }
         .to_str()
         .unwrap_or("the transaction could not be read");
-    Err(reason)
+    Err((reason, d))
 }
 
 /* ---- a Safe transaction proved against the hash being signed ---------- */
