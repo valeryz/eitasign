@@ -1,0 +1,243 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>eita HID console</title>
+<style>
+ body { font: 13px/1.5 ui-monospace, Menlo, monospace; margin: 2rem; max-width: 70rem; }
+ #log { white-space: pre-wrap; background: #111; color: #ddd; padding: 1rem;
+        border-radius: 4px; min-height: 20rem; overflow-x: auto; }
+ button { font: inherit; padding: .3rem .6rem; margin: 0 .3rem .3rem 0; }
+ .tx { color: #7ad; } .rx { color: #9d7; } .err { color: #e77; } .note { color: #888; }
+ input { font: inherit; width: 100%; box-sizing: border-box; }
+</style>
+<h1>eita HID console</h1>
+<p class="note">Speaks Ledger's APDU-over-HID framing straight to the device, with no
+Ledger library in between. Everything is also on <code>window</code>: open the
+console and call <code>exchange("b0010000")</code>, <code>getAddress()</code>,
+<code>signTx(hex)</code>, <code>dump()</code>.</p>
+
+<p>
+ <button onclick="connect()">connect</button>
+ <button onclick="appVersion()">app version</button>
+ <button onclick="getAddress()">get address</button>
+ <button onclick="heartbeat(10)">heartbeat ×10</button>
+ <button onclick="dmkOpen()">replay DMK open</button>
+ <button onclick="dump()">dump for checksig</button>
+ <button onclick="document.getElementById('log').textContent=''">clear</button>
+</p>
+<p>unsigned transaction (hex, with the 0x02 type byte if any):<br>
+ <input id="tx" placeholder="02f8..."></p>
+<p>
+ <button onclick="signTx(document.getElementById('tx').value)">sign it</button>
+ <button onclick="signTx(document.getElementById('tx').value, true)">sign it (store/start)</button>
+</p>
+<div id="log"></div>
+
+<script>
+const LOG = document.getElementById('log');
+function say(cls, s) {
+  const n = document.createElement('span');
+  n.className = cls; n.textContent = s + "\n"; LOG.appendChild(n);
+  LOG.scrollTop = LOG.scrollHeight;
+  console.log(s);
+}
+const hex = b => [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+const unhex = s => {
+  s = s.trim().replace(/^0x/i, '').replace(/[\s:]/g, '');
+  if (s.length % 2) throw new Error('odd hex length');
+  return new Uint8Array(s.match(/../g)?.map(x => parseInt(x, 16)) ?? []);
+};
+
+// --- framing: 2-byte channel, tag 0x05, 2-byte sequence, length on seq 0 ---
+const TAG = 0x05, REPORT = 64, HDR = 5;
+let dev = null, channel = 0x0101, waiters = [];
+
+function frames(apdu) {
+  const out = [];
+  let sent = 0, i = 0;
+  do {
+    const p = new Uint8Array(REPORT);
+    p[0] = channel >> 8; p[1] = channel & 0xff; p[2] = TAG;
+    p[3] = i >> 8; p[4] = i & 0xff;
+    let off = HDR;
+    if (i === 0) { p[5] = apdu.length >> 8; p[6] = apdu.length & 0xff; off = HDR + 2; }
+    const take = Math.min(apdu.length - sent, REPORT - off);
+    p.set(apdu.subarray(sent, sent + take), off);
+    out.push(p); sent += take; i++;
+  } while (sent < apdu.length);
+  return out;
+}
+
+async function connect() {
+  const [d] = await navigator.hid.requestDevice({ filters: [{ vendorId: 0x2c97 }] });
+  if (!d) { say('err', 'no device chosen'); return; }
+  dev = d;
+  if (!dev.opened) await dev.open();
+  dev.addEventListener('inputreport', e => {
+    const r = new Uint8Array(e.data.buffer);
+    const w = waiters.shift();
+    if (w) w(r); else say('note', 'unsolicited report: ' + hex(r));
+  });
+  say('note', `connected: ${dev.productName} (collections ${dev.collections.length})`);
+  return dev;
+}
+
+function nextReport(ms = 30000) {
+  return new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error('timed out waiting for a report')), ms);
+    waiters.push(r => { clearTimeout(t); res(r); });
+  });
+}
+
+async function exchange(apduHex, { quiet = false, timeout = 120000 } = {}) {
+  if (!dev) await connect();
+  const apdu = unhex(apduHex);
+  if (!quiet) say('tx', '>> ' + hex(apdu));
+  for (const f of frames(apdu)) await dev.sendReport(0, f);
+
+  // First report carries the reply length; keep reading until we have it all.
+  let body = null, want = 0, have = 0, seq = 0;
+  for (;;) {
+    const r = await nextReport(timeout);
+    if (r[2] !== TAG) { say('err', 'bad tag in ' + hex(r)); throw new Error('bad tag'); }
+    const rseq = (r[3] << 8) | r[4];
+    if (rseq !== seq) say('err', `sequence ${rseq}, expected ${seq}`);
+    seq++;
+    if (body === null) {
+      want = (r[5] << 8) | r[6];
+      body = new Uint8Array(want);
+      const take = Math.min(want, REPORT - HDR - 2);
+      body.set(r.subarray(HDR + 2, HDR + 2 + take), 0); have = take;
+    } else {
+      const take = Math.min(want - have, REPORT - HDR);
+      body.set(r.subarray(HDR, HDR + take), have); have += take;
+    }
+    if (have >= want) break;
+  }
+  const sw = (body[want - 2] << 8) | body[want - 1];
+  const data = body.subarray(0, want - 2);
+  if (!quiet) say(sw === 0x9000 ? 'rx' : 'err',
+                  `<< sw=${sw.toString(16).padStart(4, '0')}` +
+                  (data.length ? ` data(${data.length}) ` + hex(data) : ''));
+  return { sw, data };
+}
+
+// --- commands ---------------------------------------------------------------
+
+async function appVersion() {
+  const { sw, data } = await exchange('b0010000');
+  if (sw !== 0x9000) return;
+  let i = 1;                       // data[0] is the format byte
+  const lv = () => { const n = data[i++]; const s = new TextDecoder().decode(data.subarray(i, i + n)); i += n; return s; };
+  say('note', `app "${lv()}" version "${lv()}"` + (i < data.length ? ` flags ${hex(data.subarray(i + 1))}` : ''));
+  return data;
+}
+
+function pathBytes(path = "m/44'/60'/0'/0/0") {
+  const parts = path.replace(/^m\//, '').split('/');
+  const out = [parts.length];
+  for (const p of parts) {
+    const hard = p.endsWith("'") || p.endsWith('h');
+    const n = (parseInt(p, 10) >>> 0) + (hard ? 0x80000000 : 0);
+    out.push((n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff);
+  }
+  return new Uint8Array(out);
+}
+
+let lastAddress = null;
+
+async function getAddress(path = "m/44'/60'/0'/0/0", display = false) {
+  const p = pathBytes(path);
+  const { sw, data } = await exchange('e002' + (display ? '01' : '00') + '00' +
+                                      p.length.toString(16).padStart(2, '0') + hex(p));
+  if (sw !== 0x9000) return;
+  const pkLen = data[0];
+  const addrLen = data[1 + pkLen];
+  lastAddress = '0x' + new TextDecoder().decode(data.subarray(2 + pkLen, 2 + pkLen + addrLen));
+  say('note', `${path} -> ${lastAddress}  (pubkey ${pkLen} bytes)`);
+  return lastAddress;
+}
+
+async function heartbeat(n = 10, ms = 1000) {
+  for (let i = 0; i < n; i++) {
+    const t0 = performance.now();
+    try {
+      const { sw } = await exchange('b0010000', { quiet: true, timeout: 2000 });
+      say('note', `heartbeat ${i + 1}/${n}: sw=${sw.toString(16)} in ${(performance.now() - t0).toFixed(0)} ms`);
+    } catch (e) {
+      say('err', `heartbeat ${i + 1}/${n}: ${e.message} after ${(performance.now() - t0).toFixed(0)} ms` +
+                 '  <-- this is what makes the host declare the device gone');
+    }
+    await new Promise(r => setTimeout(r, ms));
+  }
+}
+
+/* What the Ledger device-management-kit sends when a session opens, in order.
+   Replaying it by hand shows which of these we answer and which we refuse. */
+async function dmkOpen() {
+  for (const [name, apdu] of [['GetAppAndVersion', 'b0010000'],
+                              ['GetOsVersion', 'e0010000'],
+                              ['GetChallenge', 'e0200000'],
+                              ['GetAppConfiguration', 'e0060000']]) {
+    say('note', '--- ' + name);
+    try { await exchange(apdu); } catch (e) { say('err', e.message); }
+  }
+}
+
+let last = null;   // { tx, hash, r, s, recid } of the most recent signature
+
+/* INS 0x04: P1 0x00 first chunk / 0x80 continuation.  P2 selects the mode:
+   0x00 sign now, 0x01 store without signing, 0x02 sign what was stored. */
+async function signTx(txHex, useStore = false) {
+  const tx = unhex(txHex);
+  if (!tx.length) { say('err', 'no transaction given'); return; }
+  const p = pathBytes();
+  const body = new Uint8Array(p.length + tx.length);
+  body.set(p, 0); body.set(tx, p.length);
+  const p2 = useStore ? 0x01 : 0x00;
+
+  say('note', `signing ${tx.length} bytes in ${Math.ceil(body.length / 255)} chunk(s), p2=0x${p2.toString(16).padStart(2, '0')}`);
+  let res = null;
+  for (let off = 0; off < body.length; off += 255) {
+    const chunk = body.subarray(off, off + 255);
+    const p1 = off === 0 ? 0x00 : 0x80;
+    res = await exchange('e004' + p1.toString(16).padStart(2, '0') +
+                         p2.toString(16).padStart(2, '0') +
+                         chunk.length.toString(16).padStart(2, '0') + hex(chunk));
+    if (res.sw !== 0x9000) { say('err', 'chunk refused, stopping'); return res; }
+  }
+  if (useStore) { say('note', '--- start (p2=0x02, empty body)'); res = await exchange('e0040002' + '00'); }
+
+  if (res.sw !== 0x9000 || res.data.length < 65) { say('err', 'no signature in the reply'); return res; }
+  last = { tx, recid: res.data[0], r: res.data.subarray(1, 33), s: res.data.subarray(33, 65) };
+  say('note', `recid ${last.recid}  r ${hex(last.r)}  s ${hex(last.s)}`);
+  say('note', 'call dump() and paste into: python3 -I tools/checksig.py - 0x<your address>');
+  return last;
+}
+
+/* We deliberately do not hash in the browser: checksig.py recomputes
+   keccak256(tx) itself, which is one of the things worth checking.  dump()
+   therefore emits the transaction and the signature only. */
+function dump() {
+  if (!last) { say('err', 'nothing signed yet'); return; }
+  const lines = [];
+  const block = (label, b) => {
+    lines.push(`INFO: ledger: ${label} (${b.length} bytes)`);
+    for (let i = 0; i < b.length; i += 32)
+      lines.push(`INFO: ledger: ${label}[${String(i).padStart(4, '0')}] ${hex(b.subarray(i, i + 32))}`);
+  };
+  block('tx', last.tx);
+  lines.push(`INFO: ledger: path m/44'/60'/0'/0/0`);
+  lines.push(`INFO: ledger: signed (recid ${last.recid})`);
+  block('sig-r', last.r);
+  block('sig-s', last.s);
+  const text = lines.join('\n');
+  say('note', '--- paste the following into checksig.py (no signed-hash line: it recomputes it)\n' + text);
+  navigator.clipboard?.writeText(text).then(() => say('note', '(copied to the clipboard)'), () => {});
+  return text;
+}
+
+Object.assign(window, { connect, exchange, appVersion, getAddress, heartbeat,
+                        dmkOpen, signTx, dump, pathBytes, hex, unhex,
+                        get last() { return last; } });
+say('note', 'ready. click connect, or call connect() from the console.');
+</script>

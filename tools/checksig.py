@@ -161,16 +161,21 @@ def show(name, raw):
 
 
 def main(argv):
-    text = open(argv[1]).read() if len(argv) > 1 else sys.stdin.read()
+    src = argv[1] if len(argv) > 1 else "-"
+    text = sys.stdin.read() if src == "-" else open(src).read()
     dumps, recid, path = parse_log(text)
     expect = argv[2].lower().removeprefix("0x") if len(argv) > 2 else None
 
-    missing = [k for k in ("tx", "signed-hash", "sig-r", "sig-s") if k not in dumps]
+    missing = [k for k in ("tx", "sig-r", "sig-s") if k not in dumps]
     if missing or recid is None:
-        print("log is missing %s" % ", ".join(missing + ([] if recid is not None else ["recid"])))
+        print("input is missing %s" % ", ".join(missing + ([] if recid is not None else ["recid"])))
         return 2
 
-    tx, digest = dumps["tx"], dumps["signed-hash"]
+    tx = dumps["tx"]
+    # A device log reports the hash it actually signed, so we can check it.  A
+    # dump from the HID console does not, and there is nothing to check: we
+    # take keccak256(tx) as given and only the signer is under test.
+    digest = dumps.get("signed-hash")
     r_b, s_b = dumps["sig-r"], dumps["sig-s"]
     r, s = int.from_bytes(r_b, "big"), int.from_bytes(s_b, "big")
     print("path   %s" % (path or "(not logged)"))
@@ -178,9 +183,13 @@ def main(argv):
 
     # 1. the hash
     ours = keccak256(tx)
-    ok_hash = ours == digest
-    print("hash   %s  %s" % (digest.hex(), "= keccak256(tx)" if ok_hash else
-                             "!= keccak256(tx) = " + ours.hex()))
+    ok_hash = digest is None or ours == digest
+    if digest is None:
+        digest = ours
+        print("hash   %s  (keccak256(tx); the input did not report one)" % digest.hex())
+    else:
+        print("hash   %s  %s" % (digest.hex(), "= keccak256(tx)" if ok_hash else
+                                 "!= keccak256(tx) = " + ours.hex()))
 
     # 2. the signer
     pt = recover(digest, r, s, recid)
