@@ -179,7 +179,8 @@ class Device:
             if sent >= len(apdu):
                 return out
 
-    def exchange(self, apdu, timeout_ms=120000):
+    def send(self, apdu):
+        """Write an APDU and return at once, without waiting for its reply."""
         if isinstance(apdu, str):
             apdu = bytes.fromhex(apdu.replace(" ", ""))
         if self.trace:
@@ -188,6 +189,8 @@ class Device:
             if LIB.hid_write(self.h, b"\x00" + f, len(f) + 1) < 0:
                 raise IOError("hid_write failed: %s" % LIB.hid_error(self.h))
 
+    def recv(self, timeout_ms=120000):
+        """Reassemble one reply. Returns (sw, data); raises on timeout."""
         body, want, have, seq = None, 0, 0, 0
         buf = ctypes.create_string_buffer(REPORT)
         deadline = time.monotonic() + timeout_ms / 1000.0
@@ -224,6 +227,10 @@ class Device:
         if self.trace:
             print("<< sw=%04x%s" % (sw, (" data(%d) " % len(data)) + data.hex() if data else ""))
         return sw, data
+
+    def exchange(self, apdu, timeout_ms=120000):
+        self.send(apdu)
+        return self.recv(timeout_ms)
 
 
 # --- the commands -----------------------------------------------------------
