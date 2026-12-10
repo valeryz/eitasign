@@ -145,6 +145,10 @@ static int cmd_app_version(uint8_t *out, size_t out_cap, size_t *out_len) {
     return reply(out, out_cap, out_len, body, n, SW_OK);
 }
 
+int ethapp_app_version_reply(uint8_t *out, size_t out_cap, size_t *out_len) {
+    return cmd_app_version(out, out_cap, out_len);
+}
+
 static int cmd_get_config(uint8_t *out, size_t out_cap, size_t *out_len) {
     /* flags, then major.minor.patch as three decimal bytes.
      *

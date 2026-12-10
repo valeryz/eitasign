@@ -11,6 +11,7 @@
 //! device — and a browser will refuse the FIDO usage page outright.
 
 use core::ffi::c_void;
+use std::time::Duration;
 
 use crate::{buttons, panel::Panel, wallet};
 
@@ -59,6 +60,8 @@ extern "C" {
     fn ethapp_handle(s: *mut EthSession, h: *const EthHooks,
                      apdu: *const u8, len: usize,
                      out: *mut u8, out_cap: usize, out_len: *mut usize) -> i32;
+    fn ethapp_app_version_reply(out: *mut u8, out_cap: usize,
+                                out_len: *mut usize) -> i32;
 }
 
 const APDU_DONE: i32 = 1;
@@ -93,6 +96,107 @@ struct Ctx {
     /// typed-data request whether or not it proves out, so a preimage can
     /// never be shown beside a second, different signature.
     pending_safe_tx: Option<Vec<u8>>,
+    /// A second connection to the USB server, for answering the host's
+    /// heartbeat from inside a confirmation. The serving loop keeps its own;
+    /// sharing one would mean borrowing `Ctx` across `ethapp_handle`, which
+    /// holds a raw pointer to it.
+    usb: usb_bao1x::UsbHid,
+    /// Reassembly for the reports that arrive WHILE a person is deciding.
+    /// Separate from the serving loop's: that one holds the command being
+    /// confirmed, and feeding heartbeat packets into it would destroy the
+    /// very request on screen.
+    ping_reasm: Box<ApduReasm>,
+    ping_out: Vec<u8>,
+    ping_reports: Vec<u8>,
+}
+
+impl Ctx {
+    /// Wait for the person's decision WITHOUT going deaf to the host.
+    ///
+    /// The host polls `getAppAndVersion` every second and writes the device
+    /// off if it does not answer within 800 ms
+    /// (DEVICE_SESSION_REFRESHER_POLLING_INTERVAL / PINGER_TIMEOUT in
+    /// @ledgerhq/device-management-kit, which is what both MetaMask and
+    /// Safe's web app now use). A plain `buttons.recv()` here blocks the one
+    /// thread that reads USB for as long as a person takes to read the
+    /// screen — so every confirmation ended with the host deciding the
+    /// device had been unplugged, which is what the reconnect cycles and the
+    /// abandoned empty keyrings were.
+    ///
+    /// So: short waits on the buttons, and between them, answer anything the
+    /// host asks that can be answered without touching the request under
+    /// confirmation. That is the heartbeat and nothing else — see `pump`.
+    fn decide(&mut self) -> buttons::Decision {
+        use std::sync::mpsc::RecvTimeoutError;
+        loop {
+            match self.buttons.recv_timeout(Duration::from_millis(120)) {
+                Ok(d) => return d,
+                Err(RecvTimeoutError::Timeout) => self.pump(),
+                Err(RecvTimeoutError::Disconnected) => {
+                    // The button thread is gone. Refusing is the only safe
+                    // reading: a decision that cannot be made is not consent.
+                    log::error!("ledger: the button thread stopped; refusing");
+                    return buttons::Decision::Rejected;
+                }
+            }
+        }
+    }
+
+    /// Answer the host's heartbeat, if it asked, and nothing else.
+    ///
+    /// Deliberately narrow. `getAppAndVersion` reads no state and depends on
+    /// no session, so answering it mid-confirmation is safe. Every other
+    /// command is left unanswered rather than refused: a `0x6985` here would
+    /// be indistinguishable from the person rejecting what is on screen, and
+    /// the host is not supposed to be sending anything else while a device
+    /// action is in flight. Unanswered is also what happened before this
+    /// function existed, so nothing is made worse by it.
+    fn pump(&mut self) {
+        // A short read: this runs between button polls, and a long one would
+        // just move the deafness rather than remove it.
+        let report = match self.usb.u2f_wait_incoming_timeout(20) {
+            Ok(r) => r,
+            Err(_) => return,
+        };
+        let st = unsafe {
+            apdu_reasm_push(&mut *self.ping_reasm,
+                            report.packet.as_ptr(), report.packet.len())
+        };
+        if st != APDU_DONE {
+            return;
+        }
+        let have = self.ping_reasm.have as usize;
+        if have < 2 {
+            return;
+        }
+        let (cla, ins) = (self.ping_reasm.buf[0], self.ping_reasm.buf[1]);
+        if !(cla == 0xb0 && ins == 0x01) {
+            log::info!("ledger: cla={cla:#04x} ins={ins:#04x} arrived during a \
+                        confirmation and was left unanswered");
+            return;
+        }
+
+        let mut out_len: usize = 0;
+        let rc = unsafe {
+            ethapp_app_version_reply(self.ping_out.as_mut_ptr(),
+                                     self.ping_out.len(), &mut out_len)
+        };
+        if rc != 0 {
+            return;
+        }
+        let n = unsafe {
+            apdu_frame(self.ping_reports.as_mut_ptr(), self.ping_reports.len(),
+                       self.ping_reasm.channel,
+                       self.ping_out.as_ptr(), out_len)
+        };
+        for i in 0..n {
+            let mut r = usb_bao1x::RawFidoReport::default();
+            r.packet.copy_from_slice(&self.ping_reports[i * 64..(i + 1) * 64]);
+            if self.usb.u2f_send(r).is_err() {
+                return;
+            }
+        }
+    }
 }
 
 fn path_slice<'a>(path: *const u32, n: u32) -> &'a [u32] {
@@ -219,7 +323,7 @@ extern "C" fn hook_confirm_address(ctx: *mut c_void, addr: *const u8) -> i32 {
     let text = wallet::format_address(&a);
     log::info!("ledger: host asks to show {text}");
     c.panel.show_address(&text, c.dev_key);
-    let approved = matches!(c.buttons.recv(), Ok(buttons::Decision::Approved));
+    let approved = matches!(c.decide(), buttons::Decision::Approved);
     log::info!("ledger: address {}", if approved { "approved" } else { "rejected" });
     approved as i32
 }
@@ -332,7 +436,7 @@ extern "C" fn hook_confirm_typed_hashes(ctx: *mut c_void, domain: *const u8,
     if !try_safe_tx(c, &da, &ha) {
         c.panel.show_typed_hashes(&hex32(d), &hex32(h), c.dev_key);
     }
-    let approved = matches!(c.buttons.recv(), Ok(buttons::Decision::Approved));
+    let approved = matches!(c.decide(), buttons::Decision::Approved);
     log::info!("ledger: typed data {}", if approved { "approved" } else { "rejected" });
     if !approved {
         c.panel.show_outcome(
@@ -409,7 +513,7 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
         }
     }
 
-    let approved = matches!(c.buttons.recv(), Ok(buttons::Decision::Approved));
+    let approved = matches!(c.decide(), buttons::Decision::Approved);
     log::info!("ledger: transaction {}", if approved { "approved" } else { "rejected" });
     if !approved {
         c.panel.show_outcome(
@@ -430,7 +534,16 @@ pub fn serve(seed: wallet::Seed, panel: Box<Panel>,
     let account = wallet::address(seed.as_slice(), &wallet::ETH_PATH)
         .map(|a| wallet::format_address(&a))
         .unwrap_or_else(|_| String::from("0x (unknown)"));
-    let mut ctx = Ctx { seed, account, panel, buttons, dev_key, pending_safe_tx: None };
+    let mut ping_reasm: Box<ApduReasm> = unsafe { Box::new_zeroed().assume_init() };
+    unsafe { apdu_reasm_init(&mut *ping_reasm) };
+    let mut ctx = Ctx {
+        seed, account, panel, buttons, dev_key,
+        pending_safe_tx: None,
+        usb: usb_bao1x::UsbHid::new(),
+        ping_reasm,
+        ping_out: vec![0u8; 64],
+        ping_reports: vec![0u8; 64 * 2],
+    };
     let hooks = EthHooks {
         address: hook_address,
         sign: hook_sign,

@@ -136,6 +136,20 @@ int ethapp_handle(EthSession *s, const EthHooks *h,
                   const uint8_t *apdu, size_t len,
                   uint8_t *out, size_t out_cap, size_t *out_len);
 
+/* The reply to CLA 0xb0 INS 0x01 on its own, with no session and no hooks.
+ *
+ * The host POLLS that command once a second and gives the device 800 ms to
+ * answer; miss it and the device is taken for disconnected, mid-operation.
+ * Meanwhile a confirmation screen holds this device for as long as a person
+ * takes to decide. So the firmware has to answer the heartbeat from inside
+ * that wait, and it must not re-enter `ethapp_handle` to do it — the session
+ * is borrowed and a hook is on the stack.
+ *
+ * Hence this: the same bytes, from the same code, reachable on its own. It
+ * reads nothing and writes nothing but `out`, so calling it during a
+ * confirmation is safe. */
+int ethapp_app_version_reply(uint8_t *out, size_t out_cap, size_t *out_len);
+
 /* Is `buf` a complete RLP item (or EIP-2718 typed envelope)? Returns 1 when
    the declared length is present, 0 when more bytes are needed, -1 when the
    encoding is malformed. How the device knows a chunked transaction has
