@@ -127,12 +127,19 @@ static const uint8_t PATH[] = {
     0x80,0,0,44, 0x80,0,0,60, 0x80,0,0,0, 0,0,0,0, 0,0,0,0
 };
 
-static size_t build(uint8_t *apdu, uint8_t ins, uint8_t p1,
-                    const uint8_t *data, size_t dlen) {
-    apdu[0] = ETHAPP_CLA; apdu[1] = ins; apdu[2] = p1; apdu[3] = 0x00;
+static size_t build_p2(uint8_t *apdu, uint8_t ins, uint8_t p1, uint8_t p2,
+                       const uint8_t *data, size_t dlen) {
+    apdu[0] = ETHAPP_CLA; apdu[1] = ins; apdu[2] = p1; apdu[3] = p2;
     apdu[4] = (uint8_t)dlen;
     if (dlen) memcpy(apdu + 5, data, dlen);
     return 5 + dlen;
+}
+
+/* Most commands here leave P2 at zero. 0x0c does not -- see the P2 cases
+   below -- which is why the parameter exists at all. */
+static size_t build(uint8_t *apdu, uint8_t ins, uint8_t p1,
+                    const uint8_t *data, size_t dlen) {
+    return build_p2(apdu, ins, p1, 0x00, data, dlen);
 }
 
 int main(void) {
@@ -374,8 +381,8 @@ int main(void) {
         memcpy(data, PATH, sizeof PATH);
         memset(data + sizeof PATH, 0xd0, 32);       /* domain separator */
         memset(data + sizeof PATH + 32, 0x5a, 32);  /* hashStruct */
-        size_t n = build(apdu, ETHAPP_INS_SIGN_712, ETHAPP_P1_712_HASHES,
-                         data, sizeof data);
+        size_t n = build_p2(apdu, ETHAPP_INS_SIGN_712, 0x00,
+                            ETHAPP_P2_712_LEGACY, data, sizeof data);
         ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
         CHECK(sw_of(out, olen) == SW_OK, "0x9000, got 0x%04x", sw_of(out, olen));
         CHECK(olen == 65 + 2, "v + r + s, got %zu", olen);
@@ -404,11 +411,26 @@ int main(void) {
         /* The wrong payload length must be refused, not padded or truncated:
            these are two 32-byte hashes and anything else is a different
            request. */
-        n = build(apdu, ETHAPP_INS_SIGN_712, ETHAPP_P1_712_HASHES,
+        n = build_p2(apdu, ETHAPP_INS_SIGN_712, 0x00, ETHAPP_P2_712_LEGACY,
                   data, sizeof PATH + 63);
         ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
         CHECK(sw_of(out, olen) == SW_WRONG_LENGTH, "63 bytes of hash -> 0x6700");
         printf("  ok   a payload that is not exactly two hashes is refused\n");
+
+        /* Full mode is selected by P2, and a full-mode request carries ONLY
+           the path -- no hashes. Keying the variant off P1 made this look
+           like a legacy request with a short payload, so the host got
+           0x6700 ("wrong length", i.e. a broken device) where it needed
+           0x6d00 ("command not supported", i.e. fall back). */
+        unhandled_calls = 0;
+        n = build_p2(apdu, ETHAPP_INS_SIGN_712, 0x00, ETHAPP_P2_712_FULL,
+                     PATH, sizeof PATH);
+        ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen);
+        CHECK(sw_of(out, olen) == SW_INS_UNSUPPORTED,
+              "full mode -> 0x6d00, got 0x%04x", sw_of(out, olen));
+        CHECK(unhandled_calls == 1, "full mode is logged");
+        printf("  ok   full mode (P2=1) is refused as unsupported, not as "
+               "a length error\n");
 
         /* The streaming commands are refused AND reported, so a host that
            uses them shows up in the log instead of failing silently. */

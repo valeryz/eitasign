@@ -51,8 +51,11 @@
 #define ETHAPP_INS_712_STRUCT_IMPL 0x1c
 
 /* P1 for 0x0C. */
-#define ETHAPP_P1_712_HASHES    0x00
-#define ETHAPP_P1_712_FULL      0x01
+/* 0x0c selects its variant with P2; P1 is always zero. Named for what they
+   are rather than for P1, because getting this backwards turns a
+   "command not supported" into a "wrong length". */
+#define ETHAPP_P2_712_LEGACY    0x00   /* the two hashes follow the path */
+#define ETHAPP_P2_712_FULL      0x01   /* sign what 0x1a / 0x1c streamed */
 
 /* P1 for SIGN_TRANSACTION. */
 #define ETHAPP_P1_FIRST     0x00

@@ -374,11 +374,18 @@ int ethapp_handle(EthSession *s, const EthHooks *h,
     case ETHAPP_INS_SIGN_TX:
         return cmd_sign_tx(s, h, p1, data, dlen, out, out_cap, out_len);
     case ETHAPP_INS_SIGN_712:
-        if (p1 == ETHAPP_P1_712_HASHES)
+        /* The variant is in P2, not P1 -- P1 is always zero here. Ledger's
+           own client builds this APDU as
+               { cla: 0xe0, ins: 0x0c, p1: 0, p2: legacy ? 0 : 1 }
+           so keying off P1 made every request look like the legacy one, and
+           a full-mode request (which carries only the path) then failed the
+           64-byte length check and came back 0x6700 instead of 0x6d00. The
+           host reads that as a broken device rather than an old app. */
+        if (apdu[3] == ETHAPP_P2_712_LEGACY)
             return cmd_sign_712_hashes(h, data, dlen, out, out_cap, out_len);
-        /* P1=0x01 is the full-display variant, which needs the struct to
-           have been streamed first. Logged and refused rather than answered
-           with a signature over something unexamined. */
+        /* P2=0x01 signs what was streamed by 0x1a / 0x1c. Refused until
+           those are implemented: the alternative is a signature over a
+           struct the device never saw. */
         ethapp_log_unhandled(cla, ins, p1, apdu[3]);
         return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
     case ETHAPP_INS_712_STRUCT_DEF:
