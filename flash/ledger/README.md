@@ -6,6 +6,12 @@ images in the parent directory in exactly one way: the USB stack presents
 **Ledger's vendor id (0x2c97)** and a vendor-defined HID usage page instead of
 the Baochip id and the FIDO usage page.
 
+The product id is `0x6001`. Hosts identify the model from its high byte
+against a closed table — `0x10` Nano S, `0x40` Nano X, `0x50` Nano S Plus,
+`0x60` Stax, `0x70` Flex, `0x80` Apex — so an id outside it is not a new
+device class but an unidentifiable one. `0x60` is the closest of the six to
+what this actually is: a device with a large screen.
+
 Kept separate rather than replacing the stock images, because this is not a
 change you want to forget you made.
 
@@ -39,8 +45,8 @@ hardware wallets:
 
 ## What this means
 
-A board flashed with these claims to be a **Ledger Nano S Plus** to every
-piece of software on the host, not only to the application you are testing.
+A board flashed with these claims to be a **Ledger Stax** to every piece of
+software on the host, not only to the application you are testing.
 That is impersonating another vendor's USB identity: fine on a bench, not
 something to ship, and not something to leave on a board you hand to someone
 else.
@@ -56,4 +62,7 @@ appears only then):
     xous.uf2     from here
     apps.uf2     from the parent directory (the wallet app; unchanged by this)
 
-`apps.uf2` is built against the same v0.10.0 revision, so the ABI matches.
+`apps.uf2` is in the parent directory and not here on purpose: the USB
+identity lives in the kernel's USB service, so the application is the same
+binary either way and there is only one copy of it. It is built against the
+same v0.10.0 revision, so the ABI matches.
