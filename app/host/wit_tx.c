@@ -12,6 +12,14 @@
  * exotic here: a transaction with 1 KB of calldata reaches it immediately.
  * (The same slip, in a test helper, is what `ethereum/tests`' published trie
  * roots caught earlier — see test_mpt_support.h. Once is enough.)
+ *
+ * Twice, in the event. Getting the branch right is not enough if the shift is
+ * wider than the type: the first version of `put_long_len` walked bytes 7
+ * down to 0 of a `size_t`, which is correct on a 64-bit host and undefined on
+ * the 32-bit device, where it emitted six length bytes for a 622-byte payload
+ * and nothing on the host could see it. The lesson that generalises is not
+ * about RLP at all — a host test says nothing about a width the host does not
+ * have.
  */
 #include "wit_tx.h"
 
@@ -35,11 +43,24 @@ static void put1(Buf *b, uint8_t c) { put(b, &c, 1); }
 
 /* ---- canonical RLP ----------------------------------------------------- */
 
-/* `base + k` then the length in k minimal big-endian bytes. */
+/* `base + k` then the length in k minimal big-endian bytes.
+ *
+ * The loop is bounded by `sizeof n` and NOT by 8. `n` is a size_t, which is
+ * four bytes on the device: shifting it by 56, 48, 40 or 32 is undefined, and
+ * undefined here does not mean harmless. RISC-V's srli uses the low five bits
+ * of the shift amount, so `n >> 32` reads back as `n >> 0` and the top of the
+ * loop starts emitting bytes that are not part of the length -- a 622-byte
+ * payload came out as `fd 02 6e 00 00 02 6e` instead of `f9 02 6e`. Clang,
+ * given the same loop at -O2, compiles the shift to a trap instruction.
+ *
+ * So every item with a payload over 55 bytes was encoded with a corrupt
+ * length header on the device and correctly on the host, which is why the
+ * re-encode cross-check in txdecode.c refused every transaction carrying real
+ * calldata while the host's own tests passed. */
 static void put_long_len(Buf *b, uint8_t base, size_t n) {
-    uint8_t len[8];
+    uint8_t len[sizeof n];
     unsigned k = 0;
-    for (int i = 7; i >= 0; i--) {
+    for (int i = (int)sizeof n - 1; i >= 0; i--) {
         uint8_t c = (uint8_t)(n >> (8 * i));
         if (k || c) len[k++] = c;
     }

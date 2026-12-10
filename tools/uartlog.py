@@ -75,6 +75,13 @@ def open_raw(port, baud):
         cc[termios.VMIN] = 0
         cc[termios.VTIME] = 1          # 0.1 s read timeout
 
+        # A STANDARD speed here, not the one we want. Whenever something else
+        # has the port at 1,000,000 -- tio, or an earlier run of this -- that
+        # is the rate tcgetattr hands back, and passing it to tcsetattr fails
+        # with EINVAL. Writing a speed termios accepts keeps that from turning
+        # into a crash; the real rate is set by the ioctl below, which is the
+        # only way macOS takes a non-standard one.
+        ispeed = ospeed = termios.B9600
         termios.tcsetattr(fd, termios.TCSANOW, [iflag, oflag, cflag, lflag,
                                                 ispeed, ospeed, cc])
         # The non-standard rate, after tcsetattr: a later tcsetattr would
@@ -104,7 +111,7 @@ def main():
             continue
         try:
             fd = open_raw(port, args.baud)
-        except OSError as e:
+        except (OSError, termios.error) as e:
             print(f"--- {port}: {e}; retrying ---", file=sys.stderr)
             time.sleep(1)
             continue

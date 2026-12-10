@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""Talk to the device over USB HID from a shell, with no browser and no Ledger code.
+
+`tools/hidconsole` does this in a browser, which needs somebody to click. This
+does the same exchange from a terminal, so the loop can be driven by whoever is
+holding the device or by whoever is reading the log.
+
+libhidapi is bound with ctypes rather than a pip package: it is already on the
+machine (homebrew), and a wallet tool that pulls in dependencies to check a
+signature is a worse tool.
+
+    python3 -I tools/hidtalk.py enumerate
+    python3 -I tools/hidtalk.py version
+    python3 -I tools/hidtalk.py address "m/44'/60'/0'/0/0"
+    python3 -I tools/hidtalk.py dmk-open
+    python3 -I tools/hidtalk.py heartbeat 10
+    python3 -I tools/hidtalk.py raw b0010000
+    python3 -I tools/hidtalk.py check            # <- the one that answers something
+
+`check` derives an address, signs a transaction, and recovers the signer from
+the signature: if they differ, the device is signing with a key other than the
+one it advertises, which is enough on its own to explain a host that accepts a
+signature and then refuses to broadcast.
+"""
+
+import ctypes
+import ctypes.util
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "host"))
+sys.path.insert(0, HERE)
+from keccak256 import keccak256                                    # noqa: E402
+import checksig                                                     # noqa: E402
+
+LEDGER_VID = 0x2C97
+
+# --- libhidapi via ctypes ---------------------------------------------------
+
+
+class HidDeviceInfo(ctypes.Structure):
+    pass
+
+
+HidDeviceInfo._fields_ = [
+    ("path", ctypes.c_char_p),
+    ("vendor_id", ctypes.c_ushort),
+    ("product_id", ctypes.c_ushort),
+    ("serial_number", ctypes.c_wchar_p),
+    ("release_number", ctypes.c_ushort),
+    ("manufacturer_string", ctypes.c_wchar_p),
+    ("product_string", ctypes.c_wchar_p),
+    ("usage_page", ctypes.c_ushort),
+    ("usage", ctypes.c_ushort),
+    ("interface_number", ctypes.c_int),
+    ("next", ctypes.POINTER(HidDeviceInfo)),
+    ("bus_type", ctypes.c_int),
+]
+
+
+def _load():
+    for cand in ("/opt/homebrew/lib/libhidapi.dylib",
+                 "/usr/local/lib/libhidapi.dylib",
+                 ctypes.util.find_library("hidapi")):
+        if cand and os.path.exists(cand):
+            lib = ctypes.CDLL(cand)
+            break
+    else:
+        raise SystemExit("libhidapi not found (brew install hidapi)")
+    lib.hid_init.restype = ctypes.c_int
+    lib.hid_enumerate.restype = ctypes.POINTER(HidDeviceInfo)
+    lib.hid_enumerate.argtypes = [ctypes.c_ushort, ctypes.c_ushort]
+    lib.hid_free_enumeration.argtypes = [ctypes.POINTER(HidDeviceInfo)]
+    lib.hid_open_path.restype = ctypes.c_void_p
+    lib.hid_open_path.argtypes = [ctypes.c_char_p]
+    lib.hid_write.restype = ctypes.c_int
+    lib.hid_write.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
+    lib.hid_read_timeout.restype = ctypes.c_int
+    lib.hid_read_timeout.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                     ctypes.c_size_t, ctypes.c_int]
+    lib.hid_error.restype = ctypes.c_wchar_p
+    lib.hid_error.argtypes = [ctypes.c_void_p]
+    lib.hid_close.argtypes = [ctypes.c_void_p]
+    lib.hid_init()
+    return lib
+
+
+LIB = None
+
+
+def candidates():
+    """Every Ledger-vendor HID interface, as dicts."""
+    global LIB
+    if LIB is None:
+        LIB = _load()
+    out = []
+    head = LIB.hid_enumerate(LEDGER_VID, 0)
+    node = head
+    while node:
+        d = node.contents
+        out.append({
+            "path": d.path,
+            "vid": d.vendor_id, "pid": d.product_id,
+            "product": d.product_string, "maker": d.manufacturer_string,
+            "usage_page": d.usage_page, "usage": d.usage,
+            "interface": d.interface_number,
+        })
+        node = d.next
+    if head:
+        LIB.hid_free_enumeration(head)
+    return out
+
+
+# --- Ledger's APDU framing: channel, tag 0x05, sequence, length on seq 0 ----
+
+TAG = 0x05
+REPORT = 64
+HDR = 5
+
+
+class Device:
+    def __init__(self, path=None, channel=0x0101, trace=False):
+        self.channel = channel
+        self.trace = trace
+        found = candidates()
+        if not found:
+            raise SystemExit("no Ledger-vendor HID device found; is the board plugged in?")
+        # Prefer the vendor usage page Ledger's transport uses (0xffa0); any
+        # interface will do if the device does not advertise one.
+        pick = next((c for c in found if c["usage_page"] == 0xFFA0), found[0])
+        self.info = pick
+        self.h = LIB.hid_open_path(path or pick["path"])
+        if not self.h:
+            raise SystemExit(
+                "could not open %s (%s).\nIf a browser tab has the device, close it; "
+                "macOS hands out one HID handle at a time to some clients."
+                % (pick["path"].decode(), LIB.hid_error(None) or "no reason given"))
+        self.drain()
+
+    def drain(self):
+        """Throw away anything already queued.
+
+        An abandoned exchange leaves a reply nobody read -- a confirmation
+        approved after the host gave up, say. The next exchange would take
+        those reports for its own answer and report a stale signature as a
+        fresh one, which is the most misleading failure this tool could have.
+        """
+        buf = ctypes.create_string_buffer(REPORT)
+        dropped = 0
+        while LIB.hid_read_timeout(self.h, buf, REPORT, 20) > 0:
+            dropped += 1
+        if dropped:
+            print("(dropped %d stale report(s) left over from an earlier exchange)"
+                  % dropped)
+
+    def close(self):
+        if self.h:
+            LIB.hid_close(self.h)
+            self.h = None
+
+    def frames(self, apdu):
+        out, sent, i = [], 0, 0
+        while True:
+            p = bytearray(REPORT)
+            p[0:2] = self.channel.to_bytes(2, "big")
+            p[2] = TAG
+            p[3:5] = i.to_bytes(2, "big")
+            off = HDR
+            if i == 0:
+                p[5:7] = len(apdu).to_bytes(2, "big")
+                off = HDR + 2
+            take = min(len(apdu) - sent, REPORT - off)
+            p[off:off + take] = apdu[sent:sent + take]
+            out.append(bytes(p))
+            sent += take
+            i += 1
+            if sent >= len(apdu):
+                return out
+
+    def exchange(self, apdu, timeout_ms=120000):
+        if isinstance(apdu, str):
+            apdu = bytes.fromhex(apdu.replace(" ", ""))
+        if self.trace:
+            print(">> " + apdu.hex())
+        for f in self.frames(apdu):
+            if LIB.hid_write(self.h, b"\x00" + f, len(f) + 1) < 0:
+                raise IOError("hid_write failed: %s" % LIB.hid_error(self.h))
+
+        body, want, have, seq = None, 0, 0, 0
+        buf = ctypes.create_string_buffer(REPORT)
+        deadline = time.monotonic() + timeout_ms / 1000.0
+        while True:
+            left = int((deadline - time.monotonic()) * 1000)
+            if left <= 0:
+                raise TimeoutError("no reply in %d ms" % timeout_ms)
+            n = LIB.hid_read_timeout(self.h, buf, REPORT, min(left, 1000))
+            if n < 0:
+                raise IOError("hid_read failed: %s" % LIB.hid_error(self.h))
+            if n == 0:
+                continue
+            r = buf.raw[:n]
+            if r[2] != TAG:
+                raise IOError("bad tag in report " + r.hex())
+            rseq = int.from_bytes(r[3:5], "big")
+            if rseq != seq:
+                print("  (sequence %d, expected %d)" % (rseq, seq))
+            seq += 1
+            if body is None:
+                want = int.from_bytes(r[5:7], "big")
+                body = bytearray(want)
+                take = min(want, REPORT - HDR - 2)
+                body[0:take] = r[HDR + 2:HDR + 2 + take]
+                have = take
+            else:
+                take = min(want - have, REPORT - HDR)
+                body[have:have + take] = r[HDR:HDR + take]
+                have += take
+            if have >= want:
+                break
+        sw = int.from_bytes(body[want - 2:want], "big")
+        data = bytes(body[:want - 2])
+        if self.trace:
+            print("<< sw=%04x%s" % (sw, (" data(%d) " % len(data)) + data.hex() if data else ""))
+        return sw, data
+
+
+# --- the commands -----------------------------------------------------------
+
+def path_bytes(path="m/44'/60'/0'/0/0"):
+    parts = path.replace("m/", "", 1).split("/")
+    out = bytearray([len(parts)])
+    for p in parts:
+        hard = p.endswith("'") or p.endswith("h")
+        n = int(p.rstrip("'h")) + (0x80000000 if hard else 0)
+        out += n.to_bytes(4, "big")
+    return bytes(out)
+
+
+def cmd_version(dev):
+    sw, data = dev.exchange("b0010000")
+    if sw != 0x9000:
+        print("GetAppAndVersion refused: %04x" % sw)
+        return
+    i = 1
+    def lv():
+        nonlocal i
+        n = data[i]; i += 1
+        s = data[i:i + n].decode("ascii", "replace"); i += n
+        return s
+    print('app "%s" version "%s"' % (lv(), lv()), end="")
+    print(" flags %s" % data[i + 1:].hex() if i < len(data) else "")
+
+
+def cmd_address(dev, path="m/44'/60'/0'/0/0", display=False):
+    p = path_bytes(path)
+    sw, data = dev.exchange(bytes([0xE0, 0x02, 1 if display else 0, 0, len(p)]) + p)
+    if sw != 0x9000:
+        print("GetAddress refused: %04x" % sw)
+        return None
+    # Shape-check before trusting it. A reply left over from an abandoned
+    # exchange parses as an address only by accident, and a garbled address is
+    # the one output of this tool that must never be believed.
+    if len(data) < 2 or data[0] != 65 or 1 + data[0] >= len(data):
+        print("GetAddress reply is not an address: %d bytes, %s" % (len(data), data.hex()))
+        return None
+    pk_len = data[0]
+    a_len = data[1 + pk_len]
+    raw = data[2 + pk_len:2 + pk_len + a_len]
+    if a_len != 40 or any(c not in b"0123456789abcdefABCDEF" for c in raw):
+        print("GetAddress reply is not an address: %d bytes, %s" % (len(data), data.hex()))
+        return None
+    addr = "0x" + raw.decode("ascii")
+    print("%s -> %s  (pubkey %d bytes)" % (path, addr, pk_len))
+    return addr
+
+
+def cmd_dmk_open(dev):
+    for name, apdu in (("GetAppAndVersion", "b0010000"),
+                       ("GetOsVersion", "e0010000"),
+                       ("GetChallenge", "e0200000"),
+                       ("GetAppConfiguration", "e0060000")):
+        try:
+            sw, data = dev.exchange(apdu, timeout_ms=3000)
+            print("%-20s %s -> sw=%04x%s" % (name, apdu, sw,
+                  "  " + data.hex() if data else ""))
+        except Exception as exc:                                   # noqa: BLE001
+            print("%-20s %s -> %s" % (name, apdu, exc))
+
+
+def cmd_heartbeat(dev, n=10, gap=1.0):
+    """What the host does once a second, timed. A miss is why a session dies."""
+    worst = 0.0
+    for i in range(n):
+        t0 = time.monotonic()
+        try:
+            sw, _ = dev.exchange("b0010000", timeout_ms=2000)
+            ms = (time.monotonic() - t0) * 1000
+            worst = max(worst, ms)
+            print("heartbeat %2d/%d: sw=%04x in %6.1f ms" % (i + 1, n, sw, ms))
+        except Exception as exc:                                   # noqa: BLE001
+            ms = (time.monotonic() - t0) * 1000
+            print("heartbeat %2d/%d: %s after %.0f ms   <-- the host gives up at 800" %
+                  (i + 1, n, exc, ms))
+        time.sleep(gap)
+    print("worst %.1f ms (the host's pinger times out at 800)" % worst)
+
+
+def cmd_sign(dev, tx_hex, path="m/44'/60'/0'/0/0", store=False):
+    tx = bytes.fromhex(tx_hex.replace("0x", "", 1).replace(" ", ""))
+    body = path_bytes(path) + tx
+    p2 = 0x01 if store else 0x00
+    print("signing %d bytes in %d chunk(s), p2=0x%02x -- approve on the device"
+          % (len(tx), (len(body) + 254) // 255, p2))
+    sw = data = None
+    offs = list(range(0, len(body), 255))
+    for i, off in enumerate(offs):
+        chunk = body[off:off + 255]
+        p1 = 0x00 if off == 0 else 0x80
+        # Only the LAST chunk can reach a confirmation screen, so only it gets
+        # the long deadline. A non-final chunk that does not answer in a couple
+        # of seconds is the device wedged, not a person deciding -- and telling
+        # those apart is most of what this command is for.
+        last = (i == len(offs) - 1) and not store
+        t0 = time.monotonic()
+        try:
+            sw, data = dev.exchange(bytes([0xE0, 0x04, p1, p2, len(chunk)]) + chunk,
+                                    timeout_ms=120000 if last else 3000)
+        except TimeoutError as exc:
+            print("chunk %d/%d (p1=%02x, %d bytes): %s after %.0f ms"
+                  % (i + 1, len(offs), p1, len(chunk), exc,
+                     (time.monotonic() - t0) * 1000))
+            if last:
+                print("  the last chunk is the one that waits for a person;"
+                      " if nobody pressed, that is all this says.")
+            else:
+                print("  a NON-FINAL chunk went unanswered: the device"
+                      " stopped talking mid-APDU.")
+            return None
+        print("chunk %d/%d (p1=%02x, %d bytes) -> sw=%04x%s in %.0f ms"
+              % (i + 1, len(offs), p1, len(chunk), sw,
+                 " data(%d)" % len(data) if data else "",
+                 (time.monotonic() - t0) * 1000))
+        if sw != 0x9000:
+            print("refused at offset %d" % off)
+            return None
+    if store:
+        sw, data = dev.exchange(bytes([0xE0, 0x04, 0x00, 0x02, 0x00]))
+        if sw != 0x9000:
+            print("start refused: sw=%04x" % sw)
+            return None
+    if len(data) < 65:
+        print("reply has no signature: sw=%04x data=%s" % (sw, data.hex()))
+        return None
+    return {"tx": tx, "recid": data[0], "r": data[1:33], "s": data[33:65],
+            "path": path}
+
+
+def dump(sig):
+    """The signature in checksig.py's input format."""
+    lines = []
+    def block(label, b):
+        lines.append("INFO: ledger: %s (%d bytes)" % (label, len(b)))
+        for i in range(0, len(b), 32):
+            lines.append("INFO: ledger: %s[%04d] %s" % (label, i, b[i:i + 32].hex()))
+    block("tx", sig["tx"])
+    lines.append("INFO: ledger: path %s" % sig["path"])
+    lines.append("INFO: ledger: signed (recid %d)" % sig["recid"])
+    block("sig-r", sig["r"])
+    block("sig-s", sig["s"])
+    return "\n".join(lines)
+
+
+# A 0.001 ETH transfer to 0x3535..3535 on Sepolia. Nothing broadcasts it; it is
+# something to sign, chosen so the bytes are short enough to read by eye.
+PROBE_TX = ("02f283aa36a7028459682f008506fc23ac00825208943535353535353535"
+            "35353535353535353535353587038d7ea4c6800080c0")
+
+
+def cmd_check(dev, tx_hex=PROBE_TX, path="m/44'/60'/0'/0/0", store=False):
+    """Derive, sign, recover. Does the key that signs match the key advertised?"""
+    print("device: %s %s (vid %04x pid %04x, usage page %04x)"
+          % (dev.info["maker"], dev.info["product"], dev.info["vid"],
+             dev.info["pid"], dev.info["usage_page"]))
+    cmd_version(dev)
+    addr = cmd_address(dev, path)
+    if not addr:
+        return 2
+    sig = cmd_sign(dev, tx_hex, path, store)
+    if not sig:
+        return 2
+
+    digest = keccak256(sig["tx"])
+    pt = checksig.recover(digest, int.from_bytes(sig["r"], "big"),
+                          int.from_bytes(sig["s"], "big"), sig["recid"])
+    print()
+    print("hash   %s" % digest.hex())
+    print("r      %s" % sig["r"].hex())
+    print("s      %s  %s" % (sig["s"].hex(),
+          "low-s" if int.from_bytes(sig["s"], "big") * 2 <= checksig.N else "HIGH-S"))
+    print("recid  %d" % sig["recid"])
+    if pt is None:
+        print("\nVERDICT: the signature does not recover to any public key.")
+        return 1
+    rec = "0x" + checksig.address_of(pt).hex()
+    print("signer %s" % rec)
+    if rec.lower() == addr.lower():
+        print("\nVERDICT: the key that signed IS the key the device advertises.")
+        print("So the signature is ours and correct, and a host that accepts it and")
+        print("then refuses to broadcast is failing on its own side.")
+        return 0
+    print("\nVERDICT: MISMATCH. advertised %s, signed with %s." % (addr, rec))
+    print("A host that recovers the sender from the signature (ethers does, in")
+    print("Transaction.from) will reject this before broadcasting anything.")
+    return 1
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd, rest = argv[1], argv[2:]
+
+    if cmd == "enumerate":
+        found = candidates()
+        if not found:
+            print("no HID device with vendor id %04x" % LEDGER_VID)
+            return 1
+        for c in found:
+            print("pid %04x  %-12s %-10s usage %04x:%04x  iface %d  %s"
+                  % (c["pid"], c["maker"], c["product"], c["usage_page"],
+                     c["usage"], c["interface"], c["path"].decode()))
+        return 0
+
+    dev = Device(trace=("--trace" in rest))
+    rest = [a for a in rest if a != "--trace"]
+    store = "--store" in rest
+    rest = [a for a in rest if a != "--store"]
+    try:
+        if cmd == "version":
+            cmd_version(dev)
+        elif cmd == "address":
+            cmd_address(dev, *(rest or []))
+        elif cmd == "dmk-open":
+            cmd_dmk_open(dev)
+        elif cmd == "heartbeat":
+            cmd_heartbeat(dev, int(rest[0]) if rest else 10)
+        elif cmd == "raw":
+            sw, data = dev.exchange(rest[0])
+            print("sw=%04x%s" % (sw, "  " + data.hex() if data else ""))
+        elif cmd == "sign":
+            sig = cmd_sign(dev, rest[0] if rest else PROBE_TX, store=store)
+            if sig:
+                print(dump(sig))
+        elif cmd == "check":
+            return cmd_check(dev, rest[0] if rest else PROBE_TX, store=store)
+        else:
+            print("unknown command %r" % cmd)
+            return 2
+    finally:
+        dev.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

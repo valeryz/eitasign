@@ -84,6 +84,41 @@ static const struct Case CASES[] = {
     { "creation", 1, 5, 1000000, "0x1", "0x2", "", "0x0", ERC20_DATA, 68 },
 };
 
+
+/* ---- canonical RLP sizes, computed here and not by wit_tx.c -------------
+ * The point of these is to be a SECOND opinion on the length headers. A
+ * 626-byte transaction was refused on the device and accepted on the host by
+ * the same source, because `put_long_len` shifted a 32-bit size_t by 56 and
+ * emitted six length bytes where RLP wants two. Nothing in this file noticed:
+ * every case here had a payload of 55 bytes or fewer, so the long form was
+ * never reached. These compute the expected total independently, so a wrong
+ * header shows up as a wrong total length.
+ *
+ * On a 64-bit host this cannot catch the width bug itself -- only running at
+ * the device's width can. It does catch the long form being wrong for any
+ * other reason, which is what a test here can honestly promise.
+ */
+static uint32_t rlp_len_hdr(uint32_t n) {        /* header for an n-byte body */
+    if (n <= 55) return 1;
+    uint32_t k = 0;
+    for (uint32_t m = n; m; m >>= 8) k++;
+    return 1 + k;
+}
+static uint32_t rlp_len_str(const uint8_t *p, uint32_t n) {
+    if (n == 1 && p[0] <= 0x7f) return 1;        /* the byte is itself */
+    return rlp_len_hdr(n) + n;
+}
+static uint32_t rlp_len_u64(uint64_t v) {
+    if (v == 0) return 1;                        /* the empty string */
+    uint8_t be[8];
+    uint32_t k = 0;
+    for (int i = 7; i >= 0; i--) {
+        uint8_t c = (uint8_t)(v >> (8 * i));
+        if (k || c) be[k++] = c;
+    }
+    return rlp_len_str(be, k);
+}
+
 static uint32_t build_payload(const struct Case *c, uint8_t *out, uint32_t cap) {
     WitTx t;
     memset(&t, 0, sizeof t);
@@ -185,6 +220,74 @@ int main(void) {
             printf("  ok   %d flips: %d refused, %d decoded to a visibly different "
                    "transaction, 0 silent\n", checked, refused, accepted);
         }
+    }
+
+    /* ---- the long-form length boundaries ------------------------------- */
+    printf("long-form lengths, against an independently computed total:\n");
+    {
+        static uint8_t data[4096];
+        for (uint32_t i = 0; i < sizeof data; i++) data[i] = (uint8_t)(i * 7 + 11);
+
+        static const uint32_t LENS[] = {0, 1, 4, 54, 55, 56, 57, 200, 253, 254,
+                                        255, 256, 257, 576, 1000, 4096};
+        int bad = 0;
+        for (unsigned i = 0; i < sizeof LENS / sizeof LENS[0]; i++) {
+            uint32_t dl = LENS[i];
+            struct Case c = CASES[0];
+            c.data = dl ? data : NULL;
+            c.data_len = dl;
+
+            uint8_t payload[TXSIGN_MAX_RAW];
+            uint32_t plen = build_payload(&c, payload, sizeof payload);
+            if (!plen) { printf("  FAIL calldata %u: could not encode\n", dl); bad++; continue; }
+
+            uint8_t to[20];
+            memset(to, 0, 20);
+            unhex(c.to, to, 20);
+            uint8_t prio[32], fee[32], value[32];
+            u256_t u;
+            u256_from_hex(&u, c.prio);
+            for (int l = 0; l < 4; l++)
+                for (int j = 0; j < 8; j++) prio[l * 8 + j] = (uint8_t)(u.limb[3 - l] >> (56 - 8 * j));
+            u256_from_hex(&u, c.fee);
+            for (int l = 0; l < 4; l++)
+                for (int j = 0; j < 8; j++) fee[l * 8 + j] = (uint8_t)(u.limb[3 - l] >> (56 - 8 * j));
+            u256_from_hex(&u, c.value);
+            for (int l = 0; l < 4; l++)
+                for (int j = 0; j < 8; j++) value[l * 8 + j] = (uint8_t)(u.limb[3 - l] >> (56 - 8 * j));
+            uint32_t pz = 0, fz = 0, vz = 0;
+            while (pz < 32 && prio[pz] == 0) pz++;
+            while (fz < 32 && fee[fz] == 0) fz++;
+            while (vz < 32 && value[vz] == 0) vz++;
+
+            uint32_t body = rlp_len_u64(c.chain) + rlp_len_u64(c.nonce)
+                          + rlp_len_str(prio + pz, 32 - pz)
+                          + rlp_len_str(fee + fz, 32 - fz)
+                          + rlp_len_u64(c.gas)
+                          + rlp_len_str(to, 20)
+                          + rlp_len_str(value + vz, 32 - vz)
+                          + (dl ? rlp_len_str(data, dl) : 1)
+                          + 1;                          /* the empty access list */
+            uint32_t want = 1 + rlp_len_hdr(body) + body;
+
+            EitaTxView v;
+            TxDecStatus st = eita_tx_decode(payload, plen, &v);
+            if (plen != want) {
+                printf("  FAIL calldata %u: encoded %u bytes, canonical is %u"
+                       " (a length header is wrong)\n", dl, plen, want);
+                bad++;
+            } else if (st != TXDEC_OK) {
+                printf("  FAIL calldata %u: %s\n", dl, eita_tx_decode_reason(st));
+                bad++;
+            } else if (v.data_len != dl) {
+                printf("  FAIL calldata %u: came back as %u\n", dl, v.data_len);
+                bad++;
+            }
+        }
+        if (bad) fails++;
+        else printf("  ok   %u calldata sizes across the 55/255/65535 boundaries:"
+                    " every total matches the canonical one\n",
+                    (unsigned)(sizeof LENS / sizeof LENS[0]));
     }
 
     /* ---- shapes that must be refused ----------------------------------- */
