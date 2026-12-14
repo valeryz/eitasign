@@ -82,8 +82,17 @@ working untouched. Only the wallet application lives in this repository.
   `_Static_assert`s stay valid), rv32 cross-compilation targets, the Xous libc shim.
 - Portable precompiles: the OpenSSL / mcl / blst dependencies replaced by implementations
   that build for rv32, host builds unchanged.
-- Stateless execution: a world seam backed by a verified witness, and `eth_getProof`
-  Merkle-proof verification — generic, useful to any stateless consumer, not wallet-specific.
+
+The first four are on [`rv32`](https://github.com/valeryz/eita-evm/tree/rv32) and open as
+[PR #38](https://github.com/valeryz/eita-evm/pull/38).
+
+**Belongs upstream, still sitting here:**
+
+- Stateless execution — `app/host/witness.c`, `wit_verify.c`, `wit_mpt.c`, `wit_host.c`: a
+  world seam backed by a verified witness, and `eth_getProof` Merkle-proof verification.
+  None of it is wallet-specific and any stateless consumer could use it, so it is written
+  to move; it has not moved yet. Only `wit_sim.c` — which decides what a *wallet* does with
+  a bundle, and whose every decision is a refusal — is meant to stay.
 
 **Here (the application):**
 
