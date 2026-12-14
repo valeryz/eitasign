@@ -434,50 +434,81 @@ transaction and should stay that way until the keystore is provisioned.
 3. **More real proof vectors** (item 6) — a deeper trie, an extension node from
    real data, a second chain. Cheap now that the harness exists.
 
-## On-device simulation does not work yet (2026-12-14)
+## On-device simulation works (2026-12-14)
 
-`eita_sim_run` runs correctly on the host — `app/host/build/sim_check` executes a
-real Sepolia witness, agrees with `eth_call` byte for byte, and does so from a
-clean clone. On the board it kills the application process. Reproduced three
-times across two flashes of `4a1858b00805`:
+Fixed, on hardware. The cause was in the emitted interpreter, not in the
+wallet: `Evm/CL/RV32/Lower.lean` lowered `stpFpLr`/`ldpFpLr` to a frame save,
+while the X86-64 instruction selection rv32 consumes lowers both to the empty
+list — so every sp-relative displacement in the stream assumed `sp` was
+untouched, and honouring the items put the saved `ra` at `sp+8` inside the
+32-byte buffer handed to `host->sload`. All 49 sp-relative addresses in eight
+handlers were 16 bytes too low. The `EITA_PTR` suspicion recorded here before
+was wrong.
 
-- the witness transport is sound at both sizes tried: 11,558 bytes in 46 chunks
-  (636 ms) and 37,725 bytes in 148 chunks (2,072 ms), and the device answers
-  `GetAppAndVersion` after each;
-- the sign that follows never replies, and the device answers nothing
-  afterwards;
-- no panic reaches the log — but see below, the log was not reachable at all
-  during these runs, so that is not evidence of a silent death.
+Verified three ways: the emitter reproduces the committed `handlers-rv32.S`
+byte for byte before the change and differs by exactly the 32 deleted lines
+after it; upstream's `make rv32_qemu` still passes all fifteen checks; and
+`qemu/` executes a real Safe call under `qemu-system-riscv32` agreeing with
+the host and with `eth_call`. On the board, a 37,725-byte witness is accepted
+and the transaction signs.
 
-**Ruled out.** Process memory: the image loads and runs with `.bss` at 308,676
-bytes including the 254,440-byte rig, and the engine self-test passes on-chip.
-Stack depth: no frame in the simulation path exceeds 400 bytes in the built
-image. Unlowered opcodes: `c/rv32/unlowered.c` is empty and
-`Lower.no_uncovered_handlers` holds with the set empty, so the CALL family is
-not hitting a stub.
+**No proof covered it, and none easily could.** The twenty theorems over this
+lowering are about registers, coverage, hazards and instruction counts; none
+is about memory. `RV32/Sem.lean` does model memory (`mem : BitVec 32 → BitVec
+8`, `store32`) but carries one theorem and `Run.lean` two. The corrupting
+write is made by a C callback outside the modelled machine, so catching it
+properly needs the spec to say "the host writes 32 bytes at `a3`" and then to
+discharge a separation obligation: that a buffer a handler hands out is
+disjoint from its own saved return address. That property is nowhere, for any
+backend. The cheap version that would also have caught all 49 sites is a
+differential theorem that both backends compute the same sp-relative
+displacement for the same item — decidable, and `native_decide`-shaped like
+the twenty that already exist.
 
-**The leading suspect, unconfirmed.** `EITA_PTR` makes each `EvmState` pointer
-field a union with a `uint64_t`, so the field is eight bytes while an rv32
-pointer is four. `wit_sim.c` assigns `s->stack`, `s->memory`, `s->jumpdests`
-and `s->calldata` as plain pointers. On LP64 that fills the field; on ILP32 it
-fills half of it and the engine reads the rest from whatever was there. The
-static rig is zero-initialised at load, which would mask this on a first call,
-so if this is the cause the exact mechanism still needs finding. **This is the
-same shape as the `put_long_len` shift bug fixed earlier the same day: correct
-at 64 bits, wrong at 32, invisible to every host test.** It is the second time
-that shape has cost a day, which is the argument for the rv32 harness rather
-than for another guess.
+## Three host callbacks are mis-marshalled on rv32 (2026-12-14, OPEN)
 
-**What would settle it** is running the wallet and witness tests at the
-device's width. `qemu-system-riscv32` is installed; the `rv32` make target only
-compiles today, and `riscv64-elf-gcc` has no newlib, so a freestanding runtime
-(start, a mini-printf over the virt UART, exit) is needed first. A host test
-cannot see a width the host does not have.
+Found immediately after the above, by the same method, and still open.
 
-**A second obstacle, logistical.** When the board is started with the `boot`
-command on boot1's console, boot1 reports `Console moved to USB serial` and
-nothing from the application reaches UART2 thereafter — not even log lines
-known to fire, such as the one confirming a completed witness. Every successful
-log capture has followed a power-on boot instead. The board's `bootwait`
-setting is what forces the console route; turning it off should restore both
-automatic boot and the log.
+Three of the fifteen callbacks in `evm_state.h` take an argument that is not a
+pointer: `log_n` (a `uint8_t` and a `uint64_t`), `keccak256` (a `uint64_t`),
+`ext_code_copy` (two). The other twelve take pointers only.
+
+That distinction decides whether rv32 marshals them. The backend consumes the
+X86-64 selection, where every argument occupies exactly one register. On
+rv32's ilp32 ABI a pointer is one register and a `uint64_t` is an aligned
+PAIR, so a callback mixing the two has a different argument layout on the two
+targets; an all-pointer callback does not. That is why fixing the frame bug
+made twelve work and could not have made these three work.
+
+`qemu/cbprobe.c` is the differential — one source, built for the host (the
+oracle) and for rv32:
+
+| | host | rv32 |
+|---|---|---|
+| gas | 1018 | 1018 |
+| calls | 1 | 1 |
+| `n_topics` | 1 | 1 |
+| `topics` | ok | NULL |
+| `topic0` | 0x42 | 0x0 |
+| `data` | ok | NULL |
+| `len` | 32 | 0 |
+
+The call happens and charges the right gas; the arguments after `n_topics` do
+not arrive. A contract emitting an event is not exotic — every ERC-20 transfer
+does — so this is not a corner case.
+
+Visible in the wallet as a host/device disagreement on one field: for an
+0.01 ETH transfer to the Safe, `sim_check` on the host reports `LOG 1` and the
+rv32 harness reports `LOG 0`, with gas, SLOAD, CALL counts and the returned
+data all identical. Identical gas is what says the opcode ran on both.
+
+**Mitigated, not fixed.** `cb_log_n` latches `WIT_E_UNSUPPORTED` rather than
+dereferencing the null pointer it is handed, so a confirmation refuses instead
+of faulting. The fix belongs in the emitted argument staging and wants a check
+that the two backends agree on it.
+
+**Upstream's rv32 selftest cannot see this.** Its fifteen checks are
+arithmetic, gas and control flow; not one reaches a host callback. Both bugs
+found today were in the host-callback seam, and that seam is exactly what the
+selftest does not touch.
+
