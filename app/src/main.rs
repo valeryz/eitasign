@@ -13,6 +13,7 @@ mod buttons;
 mod hal;
 mod ledger_link;
 mod panel;
+mod sim;
 mod wallet;
 
 use core::ffi::c_char;

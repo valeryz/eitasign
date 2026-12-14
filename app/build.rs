@@ -139,6 +139,10 @@ fn build_wallet(engine: &PathBuf, c: &PathBuf, lean_c: &PathBuf) {
         .file(PathBuf::from("host").join("wit_mpt.c"))
         .file(PathBuf::from("host").join("wit_host.c"))
         .file(PathBuf::from("host").join("wit_create.c"))
+        // The join: verify the bundle, require it to be FOR the transaction
+        // being signed, then execute. Orchestration only -- every decision it
+        // makes is a refusal.
+        .file(PathBuf::from("host").join("wit_sim.c"))
         .file(secp.join("src/secp256k1.c"))
         .file(secp.join("src/precomputed_ecmult.c"))
         .file(secp.join("src/precomputed_ecmult_gen.c"));

@@ -27,6 +27,7 @@ struct EthHooks {
     confirm_address: extern "C" fn(*mut c_void, *const u8) -> i32,
     confirm_typed_hashes: extern "C" fn(*mut c_void, *const u8, *const u8,
                                         *const u32, u32) -> i32,
+    witness_chunk: extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32,
     confirm_tx: extern "C" fn(*mut c_void, *const u8, usize, *const u32, u32) -> i32,
     ctx: *mut c_void,
 }
@@ -96,6 +97,20 @@ struct Ctx {
     /// typed-data request whether or not it proves out, so a preimage can
     /// never be shown beside a second, different signature.
     pending_safe_tx: Option<Vec<u8>>,
+    /// A witness bundle the host pushed with 0xf0, waiting for the
+    /// transaction it claims to describe.
+    ///
+    /// Untrusted in every sense: not verified yet, and not yet known to be
+    /// about the transaction being signed. `eita_sim_run` settles both
+    /// questions before anything from it reaches the screen. Heap, not
+    /// `.bss`: a bundle is tens of kilobytes and most sessions never send
+    /// one.
+    witness: Vec<u8>,
+    /// What the bundle's first chunk said its total length would be. A
+    /// bundle that stops short is refused rather than verified as far as it
+    /// goes -- a truncated proof is not a weaker proof, it is a different
+    /// one.
+    witness_want: usize,
     /// A second connection to the USB server, for answering the host's
     /// heartbeat from inside a confirmation. The serving loop keeps its own;
     /// sharing one would mean borrowing `Ctx` across `ethapp_handle`, which
@@ -216,6 +231,14 @@ impl Ctx {
         }
     }
 }
+
+/// The largest witness bundle the device will accumulate.
+///
+/// A Safe call takes about 37 KB. This leaves room for a deeper call without
+/// letting a host grow the buffer until the allocator gives up in the middle
+/// of a confirmation. Over it, the command is REFUSED: a bundle is not
+/// something that can be usefully truncated.
+const WITNESS_MAX: usize = 192 * 1024;
 
 fn path_slice<'a>(path: *const u32, n: u32) -> &'a [u32] {
     // SAFETY: C passes a pointer to `n` indices it parsed from the APDU, and
@@ -496,8 +519,74 @@ extern "C" fn hook_confirm_typed_hashes(ctx: *mut c_void, domain: *const u8,
     approved as i32
 }
 
+/// 1219383 -> "1,219,383". Gas figures are the one number on these screens
+/// that people compare against others they have seen, and an ungrouped
+/// seven-digit number is read wrong at a glance.
+fn group_thousands(n: u64) -> String {
+    let d = n.to_string();
+    let mut out = String::with_capacity(d.len() + d.len() / 3);
+    for (i, ch) in d.chars().enumerate() {
+        if i > 0 && (d.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// One chunk of a witness bundle, from 0xf0.
+///
+/// Accumulates and nothing else. The bytes are not verified here and are not
+/// yet known to be about any particular transaction; `eita_sim_run` settles
+/// both before a single field of the result can reach the screen. What this
+/// DOES enforce is that the host declared a total up front and then sent
+/// exactly that many bytes, because a bundle that stops short is a different
+/// bundle rather than a weaker one.
+extern "C" fn hook_witness_chunk(ctx: *mut c_void, first: i32,
+                                 data: *const u8, len: usize) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    // SAFETY: ethapp.c passes the APDU data field and its parsed length, and
+    // has already checked that length against Lc.
+    let chunk = if len == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(data, len) } };
+
+    if first != 0 {
+        // The opening chunk declares the total, so the device can refuse a
+        // short bundle instead of verifying a prefix of one.
+        if chunk.len() < 4 {
+            log::warn!("ledger: witness opening chunk has no length header");
+            return -1;
+        }
+        let want = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+        if want == 0 || want > WITNESS_MAX {
+            log::warn!("ledger: witness of {want} bytes refused (cap {WITNESS_MAX})");
+            return -1;
+        }
+        c.witness.clear();
+        c.witness.reserve(want);
+        c.witness_want = want;
+        c.witness.extend_from_slice(&chunk[4..]);
+    } else {
+        if c.witness_want == 0 {
+            log::warn!("ledger: witness continuation with no opening chunk");
+            return -1;
+        }
+        if c.witness.len() + chunk.len() > c.witness_want {
+            log::warn!("ledger: witness overruns its declared {} bytes", c.witness_want);
+            c.witness.clear();
+            c.witness_want = 0;
+            return -1;
+        }
+        c.witness.extend_from_slice(chunk);
+    }
+
+    if c.witness.len() == c.witness_want {
+        log::info!("ledger: witness complete, {} bytes", c.witness.len());
+    }
+    0
+}
+
 extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
-                              _path: *const u32, _n: u32) -> i32 {
+                              path: *const u32, n: u32) -> i32 {
     let c = unsafe { &mut *(ctx as *mut Ctx) };
     let bytes = unsafe { core::slice::from_raw_parts(raw, len) };
     log::info!("ledger: host asks to sign {len} bytes");
@@ -526,6 +615,48 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                 view.chain_id, view.nonce, view.gas_limit, to, value
             );
 
+            // Run it. Only for a call: a transfer has no code, so there is
+            // nothing to execute and `ValueTransfer` already says everything
+            // true about it.
+            //
+            // The strings the effect borrows are built here, before the
+            // summary, because the summary holds references into them.
+            let sim = if view.data_len == 0 {
+                None
+            } else {
+                let sender = wallet::address(c.seed.as_slice(), path_slice(path, n))
+                    .unwrap_or([0u8; 20]);
+                let (status, r) = crate::sim::run(&c.witness, bytes, &sender);
+                log::info!(
+                    "ledger: simulate -> {:?} (witness {} bytes, wit={} tx={})",
+                    status, c.witness.len(), r.wit_status, r.tx_status);
+                if status == crate::sim::SimStatus::Ok {
+                    log::info!(
+                        "ledger: {} gas {}, SLOAD {}, SSTORE {}, LOG {}, calls {} (depth {})",
+                        if r.reverted != 0 { "REVERTED" } else { "success" },
+                        r.gas_used, r.n_sload, r.n_sstore, r.n_logs, r.n_calls, r.max_depth);
+                }
+                Some((status, r))
+            };
+            // Used, so gone. A bundle must never be able to appear
+            // beside a second, different signature -- the same reason
+            // `pending_safe_tx` is taken rather than borrowed.
+            c.witness.clear();
+            c.witness_want = 0;
+            let gas_used = sim.as_ref().map(|(_, r)| group_thousands(r.gas_used))
+                .unwrap_or_default();
+            let effect = match &sim {
+                None => eita_screens::Effect::ValueTransfer,
+                Some((crate::sim::SimStatus::Ok, r)) if r.reverted != 0 =>
+                    eita_screens::Effect::Reverts {
+                        reason: "the transaction fails; the fee is still charged",
+                    },
+                Some((crate::sim::SimStatus::Ok, _)) =>
+                    eita_screens::Effect::Simulated { changes: &[], gas_used: &gas_used },
+                Some((status, _)) =>
+                    eita_screens::Effect::Unsimulated { why: status.why() },
+            };
+
             // Before the summary, for the reason given on the SafeTx one.
             c.await_panel();
             let tx = eita_screens::TxSummary {
@@ -544,9 +675,7 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                 effect: if view.data_len == 0 {
                     eita_screens::Effect::ValueTransfer
                 } else {
-                    eita_screens::Effect::Unsimulated {
-                        why: "a contract call, not a transfer",
-                    }
+                    effect
                 },
             };
             c.panel.show_confirm(&tx, c.dev_key);
@@ -598,6 +727,8 @@ pub fn serve(seed: wallet::Seed, panel: PanelLink,
     let mut ctx = Ctx {
         seed, account, panel, buttons, dev_key,
         pending_safe_tx: None,
+        witness: Vec::new(),
+        witness_want: 0,
         usb: usb_bao1x::UsbHid::new(),
         ping_reasm,
         ping_out: vec![0u8; 64],
@@ -610,6 +741,7 @@ pub fn serve(seed: wallet::Seed, panel: PanelLink,
         pubkey_chain: hook_pubkey_chain,
         confirm_address: hook_confirm_address,
         confirm_typed_hashes: hook_confirm_typed_hashes,
+        witness_chunk: hook_witness_chunk,
         confirm_tx: hook_confirm_tx,
         ctx: &mut ctx as *mut Ctx as *mut c_void,
     };

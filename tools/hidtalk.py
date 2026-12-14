@@ -16,6 +16,8 @@ signature is a worse tool.
     python3 -I tools/hidtalk.py heartbeat 10
     python3 -I tools/hidtalk.py raw b0010000
     python3 -I tools/hidtalk.py check            # <- the one that answers something
+    python3 -I tools/hidtalk.py witness samples/safe_getthreshold.wit
+    python3 -I tools/hidtalk.py simulate samples/safe_getthreshold.wit
 
 `check` derives an address, signs a transaction, and recovers the signer from
 the signature: if they differ, the device is signing with a key other than the
@@ -314,6 +316,72 @@ def cmd_heartbeat(dev, n=10, gap=1.0):
     print("worst %.1f ms (the host's pinger times out at 800)" % worst)
 
 
+def push_witness(dev, bundle):
+    """Send a witness bundle with E0 F0, 255 bytes at a time.
+
+    The opening chunk carries a 4-byte big-endian total so the device can
+    refuse a bundle that stops short rather than verify a prefix of one. The
+    device accepts these bytes without believing any of them -- the proofs are
+    checked later, all at once, against the block's state root.
+    """
+    body = len(bundle).to_bytes(4, "big") + bundle
+    offs = list(range(0, len(body), 255))
+    print("witness: %d bytes in %d chunks" % (len(bundle), len(offs)))
+    t0 = time.monotonic()
+    for i, off in enumerate(offs):
+        chunk = body[off:off + 255]
+        p1 = 0x00 if off == 0 else 0x80
+        sw, _ = dev.exchange(bytes([0xE0, 0xF0, p1, 0x00, len(chunk)]) + chunk,
+                             timeout_ms=5000)
+        if sw != 0x9000:
+            print("  chunk %d/%d refused: %04x" % (i + 1, len(offs), sw))
+            return False
+    print("  accepted in %.0f ms" % ((time.monotonic() - t0) * 1000))
+    return True
+
+
+def cmd_simulate(dev, wit_path, tx_hex=None, path="m/44'/60'/0'/0/0"):
+    """Push a bundle, then ask the device to sign the transaction inside it.
+
+    With no transaction given, the one the bundle carries is used -- which is
+    the interesting case, because the device compares the two byte for byte
+    and refuses if they differ. Passing a DIFFERENT transaction is the test
+    that that check works.
+    """
+    bundle = open(wit_path, "rb").read()
+    if not push_witness(dev, bundle):
+        return 1
+    if tx_hex is None:
+        tx = bundle_tx(bundle)
+        if tx is None:
+            print("the bundle carries no candidate transaction; pass one")
+            return 1
+        print("using the bundle's own candidate transaction, %d bytes" % len(tx))
+        tx_hex = tx.hex()
+    return cmd_sign(dev, tx_hex, path)
+
+
+def bundle_tx(bundle):
+    """Pull the candidate transaction out of a bundle.
+
+    Mirrors WitHeaderBlock in app/host/witness.h, whose offsets are commented
+    there byte by byte. Kept here rather than shelling out so this tool stays
+    usable when the C does not build. off_tx is BLOB-relative, not
+    file-relative -- reading it as a file offset silently yields the wrong
+    bytes rather than an error.
+    """
+    if len(bundle) < 88 or bundle[:4] != b"EWB1":
+        return None
+    u32 = lambda o: int.from_bytes(bundle[o:o + 4], "little")
+    off_blob, off_tx, tx_len = u32(64), u32(72), u32(76)
+    if tx_len == 0:
+        return None
+    start = off_blob + off_tx
+    if start + tx_len > len(bundle):
+        return None
+    return bundle[start:start + tx_len]
+
+
 def cmd_sign(dev, tx_hex, path="m/44'/60'/0'/0/0", store=False):
     tx = bytes.fromhex(tx_hex.replace("0x", "", 1).replace(" ", ""))
     body = path_bytes(path) + tx
@@ -462,6 +530,10 @@ def main(argv):
                 print(dump(sig))
         elif cmd == "check":
             return cmd_check(dev, rest[0] if rest else PROBE_TX, store=store)
+        elif cmd == "witness":
+            return 0 if push_witness(dev, open(rest[0], "rb").read()) else 1
+        elif cmd == "simulate":
+            return cmd_simulate(dev, rest[0], rest[1] if len(rest) > 1 else None)
         else:
             print("unknown command %r" % cmd)
             return 2

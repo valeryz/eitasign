@@ -50,6 +50,23 @@
 #define ETHAPP_INS_712_STRUCT_DEF  0x1a
 #define ETHAPP_INS_712_STRUCT_IMPL 0x1c
 
+/* A WITNESS BUNDLE, in chunks. Not a Ledger instruction -- no stock client
+   sends it -- so it sits at 0xf0, well clear of the range their app uses, and
+   a host that never sends it simply gets no simulation.
+
+   P1 is ETHAPP_P1_FIRST for the opening chunk and ETHAPP_P1_MORE after, the
+   same convention as 0x04. The bundle can be tens of kilobytes (37 KB for one
+   Safe call), so it cannot ride along with the transaction: APDU_MAX_LEN is
+   1024 and the transaction's own cap is smaller still.
+
+   The device accepts these bytes without believing any of them. wit_verify
+   walks every proof in the bundle against the block's state root before a
+   single opcode runs, and wit_sim additionally requires that the transaction
+   inside the bundle be the SAME BYTES as the one being signed. A bundle for
+   a different transaction would otherwise render a true effect for something
+   nobody is signing, which is worse than showing no effect at all. */
+#define ETHAPP_INS_WITNESS       0xf0
+
 /* P1 for 0x0C. */
 /* 0x0c selects its variant with P2; P1 is always zero. Named for what they
    are rather than for P1, because getting this backwards turns a
@@ -121,6 +138,13 @@ typedef struct {
     int (*confirm_typed_hashes)(void *ctx, const uint8_t domain[32],
                                 const uint8_t hash_struct[32],
                                 const uint32_t *path, uint32_t n);
+
+    /* Take one chunk of a witness bundle. `first` resets the accumulator.
+       Return 0 to accept. The buffer lives on the other side of this hook so
+       the firmware is not carrying a worst-case bundle in .bss for the sake
+       of a command most hosts never send. Optional: a null pointer here makes
+       0xf0 report "instruction not supported", which is the truth. */
+    int (*witness_chunk)(void *ctx, int first, const uint8_t *data, size_t len);
 
     /* Ask the user to approve signing. `raw` is the complete transaction as
        the host sent it. Return non-zero to approve.
