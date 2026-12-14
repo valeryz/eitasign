@@ -106,6 +106,7 @@ class Producer:
         self.rpc = rpc or os.environ.get("ETH_RPC_URL") or DEFAULT_RPC
         self.verbose = verbose
         self.built = 0
+        self._cache = {}
 
     @staticmethod
     def _block_number(url):
@@ -150,7 +151,22 @@ class Producer:
         return n
 
     def build(self, tx_hex, sender):
-        """A bundle for EXACTLY these bytes, or None with the reason logged."""
+        """A bundle for EXACTLY these bytes, or None with the reason logged.
+
+        Cached by (transaction, sender). Building one costs an RPC round trip
+        per proof, about 1.4 s here, and the device is waiting the whole time
+        -- so a second signature of the same transaction, which is what every
+        retry and every rehearsal of a demo is, answers in milliseconds.
+
+        Keyed on the exact bytes, so the cache can never answer a question it
+        was not asked: that is the same rule the device enforces when it
+        refuses to simulate a bundle whose candidate transaction is not the
+        one being signed.
+        """
+        key = (tx_hex, sender)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
         out_path = os.path.join("/tmp", "witnessd-%d.wit" % os.getpid())
         argv = [sys.executable, "-I",
                 os.path.join(ROOT, "host", "make_witness.py"),
@@ -172,6 +188,7 @@ class Producer:
         os.unlink(out_path)
         self.built += 1
         log("built a %d-byte witness in %.0f ms" % (len(bundle), 1000 * (time.time() - t0)))
+        self._cache[key] = bundle
         return bundle
 
 
@@ -289,13 +306,21 @@ MAGIC_START = b"EWS1"    # us -> device: a witness of this many bytes follows
 MAGIC_CHUNK = b"EWC1"    # us -> device: one piece of it
 MAGIC_ACK = b"EWA1"      # device -> us: how many bundle bytes it holds
 
-# Bytes of bundle per chunk. A chunk must fit in ONE USB packet: the service
-# loses anything behind the first, so a frame split across packets arrives in
-# pieces and never completes. The device's SERIAL_MAX_PACKET_SIZE is 512, but
-# that is its buffer, not the endpoint's wMaxPacketSize -- at full speed a
-# bulk endpoint is 64. Overridable with --chunk so the ceiling can be
-# measured rather than assumed.
-CHUNK = 48
+# Bytes of bundle per chunk. A chunk plus its 8-byte header must fit whatever
+# this channel can carry in one go; past that the frame arrives in pieces, the
+# pieces behind the first are lost, and the transfer stalls at zero.
+#
+# Measured on the board rather than reasoned about, with `witnessd probe`:
+#
+#     frame  320   ok, 382 KB/s
+#     frame  384   never completes
+#     frame  488   never completes
+#
+# So 248 + 8 = 256, which is comfortably under the lowest size seen to fail
+# and still carries a 38866-byte bundle in 122 ms. The guess this replaces was
+# 480, from the device's SERIAL_MAX_PACKET_SIZE of 512 -- which is its buffer,
+# not what the wire will take. Overridable with --chunk.
+CHUNK = 248
 MAGIC_HELLO = b"EWH1"    # us -> device: somebody is listening
 MAGIC_HERE = b"EWD1"     # device -> us: the device is listening
 
@@ -411,7 +436,7 @@ def take_ack(acc):
         del acc[:at + 12]
 
 
-def send_bundle(fd, bundle, chunk=CHUNK, timeout=2.0, log=None):
+def send_bundle(fd, bundle, chunk=None, timeout=2.0, log=None):
     """Send a witness one acknowledged chunk at a time.
 
     Chunking is not pacing, and pacing is not enough. This channel loses data
@@ -447,6 +472,10 @@ def send_bundle(fd, bundle, chunk=CHUNK, timeout=2.0, log=None):
 
     Returns the seconds taken. Raises if the device stops acknowledging.
     """
+    # Resolved here, not in the signature: a default is bound when the
+    # function is DEFINED, so `chunk=CHUNK` froze the value --chunk was meant
+    # to change, and a sweep over five chunk sizes silently measured one.
+    chunk = CHUNK if chunk is None else chunk
     began = time.time()
     acc = bytearray()
 
@@ -645,6 +674,39 @@ def main(argv):
         print("[witnessd] %s" % e)
         return 1
 
+    # Measure the channel on its own: send a synthetic bundle and report what
+    # got through, with no signature, no button press and no HID.
+    #
+    # The device's reader assembles it and hands it to a channel nobody is
+    # reading, which costs one buffer until the next request drains it. That
+    # is a small price for being able to answer "what is this pipe's real
+    # ceiling" in one command instead of a flash cycle and a press.
+    if cmd == "probe":
+        size = 38866
+        if rest and rest[0].isdigit():
+            size = int(rest[0])
+        cands = serial_candidates()
+        path = cands[0] if cands else None
+        if path is None:
+            print("[witnessd] no CDC port; is the board plugged in?")
+            return 1
+        fd = open_serial(path)
+        try:
+            # Recognisable bytes, so a device that assembles the wrong ones
+            # says so. Not random: a repeat run should be comparable.
+            bundle = bytes((i * 7 + 11) & 0xff for i in range(size))
+            print("[witnessd] probing %s: %d bytes in %d-byte chunks"
+                  % (path, size, CHUNK))
+            try:
+                took = send_bundle(fd, bundle, log=lambda m: print("[witnessd] " + m))
+                print("[witnessd] %.0f bytes/s" % (size / max(took, 1e-6)))
+                return 0
+            except RuntimeError as e:
+                print("[witnessd] %s" % e)
+                return 1
+        finally:
+            os.close(fd)
+
     # `listen` holds no HID: that is the whole point of it.
     if cmd == "listen":
         sender = None
@@ -654,6 +716,14 @@ def main(argv):
                 print("--from needs an address")
                 return 2
             sender = rest[i + 1]
+            del rest[i:i + 2]
+        prewarm = []
+        while "--prewarm" in rest:
+            i = rest.index("--prewarm")
+            if i + 1 >= len(rest):
+                print("--prewarm needs a transaction in hex")
+                return 2
+            prewarm.append(rest[i + 1].lower().removeprefix("0x"))
             del rest[i:i + 2]
         if sender is None:
             # Ask the device, then LET GO of the HID interface before parking
@@ -670,6 +740,13 @@ def main(argv):
                 print("           If a browser already holds it, pass --from 0x...")
                 return 2
         path = rest[0] if rest else None
+        # Build ahead of being asked. A cold build is about 1.4 s of RPC with
+        # the device waiting through all of it; a rehearsal should not pay
+        # that every take.
+        for tx in prewarm:
+            log("pre-building a witness for %s..." % (tx[:16] + "..."))
+            if producer.build(tx, sender) is None:
+                log("  could not; it will be built when asked")
         return listen(producer, sender, path)
 
     dev = hidtalk.Device()

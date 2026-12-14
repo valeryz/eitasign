@@ -11,7 +11,7 @@
 //! device — and a browser will refuse the FIDO usage page outright.
 
 use core::ffi::c_void;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{buttons, panel::PanelLink, wallet};
 
@@ -801,17 +801,27 @@ fn fetch_witness_over_serial(c: &mut Ctx, tx: &[u8]) -> bool {
     link.request(&c.usb, tx);
     log::info!("ledger: asked the serial daemon for a witness for {} bytes", tx.len());
 
-    let mut waited: u32 = 0;
+    // A real clock, not a count of iterations.
+    //
+    // This loop used to add 20 to a counter per turn, on the grounds that
+    // `pump` waits 20 ms for a report. It does not: `u2f_wait_incoming_timeout`
+    // gives an error when nothing arrives and `pump` returns at once, so a
+    // "12000 ms" budget was 600 quick turns and over in a moment. A daemon
+    // needs about 1.4 s of RPC to build a bundle; the device gave up long
+    // before, then reported waiting twelve seconds. Both halves of that were
+    // wrong, and the log said the comfortable one.
+    let began = Instant::now();
     let mut got: Option<Vec<u8>> = None;
-    while waited < WITNESS_SERIAL_MS {
+    while began.elapsed().as_millis() < WITNESS_SERIAL_MS as u128 {
         if let Some(b) = link.poll() {
             got = Some(b);
             break;
         }
-        // 20 ms of listening for the host's heartbeat, which is also the wait.
+        // Listening for the signing host's heartbeat IS the wait: a session
+        // that goes unanswered for a second is a session the host drops.
         c.pump();
-        waited += 20;
     }
+    let waited = began.elapsed().as_millis();
 
     match got {
         Some(b) => {
