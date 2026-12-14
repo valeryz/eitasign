@@ -18,6 +18,12 @@ signature is a worse tool.
     python3 -I tools/hidtalk.py check            # <- the one that answers something
     python3 -I tools/hidtalk.py witness samples/safe_getthreshold.wit
     python3 -I tools/hidtalk.py simulate samples/safe_getthreshold.wit
+    python3 -I tools/hidtalk.py verdict          # <- what the last one decided
+
+`verdict` reads back the status and counts the device drew its last effect
+screen from. That answer exists nowhere else: a screen cannot be read by a
+test, and a signature is returned whether the effect was shown or refused, so
+without this "the device simulated it" rests on a photograph.
 
 `check` derives an address, signs a transaction, and recovers the signer from
 the signature: if they differ, the device is signing with a key other than the
@@ -369,7 +375,57 @@ def cmd_simulate(dev, wit_path, tx_hex=None, path="m/44'/60'/0'/0/0"):
             return 1
         print("using the bundle's own candidate transaction, %d bytes" % len(tx))
         tx_hex = tx.hex()
-    return cmd_sign(dev, tx_hex, path)
+    rc = cmd_sign(dev, tx_hex, path)
+    # The signature is only half the answer. Ask the device what it decided,
+    # because that is what the user was shown and a signature says nothing
+    # about it.
+    print("--- what the device decided:")
+    cmd_verdict(dev)
+    return rc
+
+
+SIM_STATUS = {
+    0: "ok",
+    1: "the witness bundle is malformed",
+    2: "a proof in the witness did not check out",
+    3: "the witness is for a different transaction",
+    4: "this transaction could not be read",
+    5: "the witness does not cover the recipient",
+    6: "this transaction needs more room than the device has",
+    7: "the engine stopped on something it cannot model",
+    0xff: "nothing has been simulated",
+}
+
+
+def cmd_verdict(dev):
+    """Ask the device what its LAST simulation decided.
+
+    This is the answer that otherwise only exists on the device's screen. It
+    is reported, not recomputed: the device has already acted on it, so these
+    bytes cannot change what the user was shown. Layout is documented beside
+    `encode_verdict` in app/src/sim.rs.
+    """
+    sw, data = dev.exchange("e0f0400000")
+    if sw != 0x9000:
+        print("the device refused the question: sw=%04x" % sw)
+        return 1
+    if len(data) < 76:
+        print("short verdict: %d bytes" % len(data))
+        return 1
+    be = lambda o: int.from_bytes(data[o:o + 8], "big")
+    st = data[0]
+    print("device says: %s" % SIM_STATUS.get(st, "status %d" % st))
+    if st == 0xff:
+        return 0
+    if st != 0:
+        return 1
+    print("  %s" % ("REVERTED" if data[1] else "success"))
+    print("  gas used  %d" % be(2))
+    print("  SLOAD %d  SSTORE %d  LOG %d  calls %d (max depth %d)"
+          % (be(10), be(18), be(26), be(34), data[42]))
+    n = data[43]
+    print("  returned  0x%s" % data[44:44 + n].hex() if n else "  returned nothing")
+    return 0
 
 
 def bundle_tx(bundle):
@@ -543,6 +599,8 @@ def main(argv):
             return cmd_check(dev, rest[0] if rest else PROBE_TX, store=store)
         elif cmd == "witness":
             return 0 if push_witness(dev, open(rest[0], "rb").read()) else 1
+        elif cmd == "verdict":
+            return cmd_verdict(dev)
         elif cmd == "simulate":
             return cmd_simulate(dev, rest[0], rest[1] if len(rest) > 1 else None)
         else:

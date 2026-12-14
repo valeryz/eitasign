@@ -253,6 +253,17 @@ static int cmd_witness(const EthHooks *h, uint8_t p1,
                        const uint8_t *data, uint16_t dlen,
                        uint8_t *out, size_t out_cap, size_t *out_len)
 {
+    if (p1 == ETHAPP_P1_VERDICT) {
+        size_t n = 0;
+        if (!h->witness_verdict)
+            return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
+        if (out_cap < 2 || h->witness_verdict(h->ctx, out, out_cap - 2, &n) != 0)
+            return status_only(out, out_cap, out_len, SW_WRONG_DATA);
+        out[n] = (uint8_t)(SW_OK >> 8);
+        out[n + 1] = (uint8_t)(SW_OK & 0xff);
+        *out_len = n + 2;
+        return 0;
+    }
     if (!h->witness_chunk)
         return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
     if (p1 != ETHAPP_P1_FIRST && p1 != ETHAPP_P1_MORE)

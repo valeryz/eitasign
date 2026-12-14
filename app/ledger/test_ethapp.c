@@ -37,6 +37,10 @@ struct Stub {
     uint32_t seen_path[ETHAPP_MAX_PATH];
     uint32_t seen_path_len;
     int sign_calls;
+    uint8_t wit[256];
+    size_t  wit_len;
+    int     wit_chunks;
+    int     verdict_calls;
 };
 
 static int s_address(void *ctx, uint8_t out[20], const uint32_t *path, uint32_t n) {
@@ -96,6 +100,10 @@ static int s_confirm_typed(void *ctx, const uint8_t domain[32],
 }
 
 static void hooks_init(EthHooks *h, struct Stub *st) {
+    /* Every hook the test does not set must be NULL, not stack garbage: the
+       optional ones are specified as "null means the command is unsupported",
+       and a garbage pointer there is a call into nothing. */
+    memset(h, 0, sizeof *h);
     memset(st, 0, sizeof *st);
     st->approve_address = 1;
     st->approve_tx = 1;
@@ -107,6 +115,32 @@ static void hooks_init(EthHooks *h, struct Stub *st) {
     h->confirm_typed_hashes = s_confirm_typed;
     h->confirm_tx = s_confirm_tx;
     h->ctx = st;
+}
+
+static int s_witness_chunk(void *ctx, int first, const uint8_t *data, size_t len) {
+    struct Stub *st = ctx;
+    if (first)
+        st->wit_len = 0;
+    if (st->wit_len + len > sizeof st->wit)
+        return -1;
+    memcpy(st->wit + st->wit_len, data, len);
+    st->wit_len += len;
+    st->wit_chunks++;
+    return 0;
+}
+
+/* Answers with a recognisable body so the test can tell a real answer from a
+   zeroed buffer. */
+static int s_witness_verdict(void *ctx, uint8_t *out, size_t cap, size_t *len) {
+    struct Stub *st = ctx;
+    st->verdict_calls++;
+    if (cap < 76)
+        return -1;
+    memset(out, 0, 76);
+    out[0] = 0;            /* ok */
+    out[9] = 0x42;         /* low byte of gas_used */
+    *len = 76;
+    return 0;
 }
 
 static uint16_t sw_of(const uint8_t *out, size_t len) {
@@ -549,6 +583,73 @@ int main(void) {
         CHECK(ethapp_tx_complete(noncanon, 3) == -1,
               "a long form declaring under 56 bytes is refused");
         printf("  ok   prefixes, trailing bytes, typed envelopes, non-canonical forms\n");
+    }
+
+    /* ---- WITNESS (0xf0) ----------------------------------------------- */
+    printf("WITNESS:\n");
+    {
+        /* Without the hooks, 0xf0 must say so rather than crash. This is the
+           case a stock Ledger host hits, and it is also what the test's own
+           hook table used to contain by accident: stack garbage. */
+        hooks_init(&h, &st); ethapp_session_init(&sess);
+        size_t n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_FIRST, TX, 8);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_INS_UNSUPPORTED,
+              "no hook means unsupported, got 0x%04x", sw_of(out, olen));
+        n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_VERDICT, NULL, 0);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_INS_UNSUPPORTED,
+              "and so does the verdict, got 0x%04x", sw_of(out, olen));
+        printf("  ok   0xf0 is unsupported, not undefined, without its hooks\n");
+    }
+    {
+        hooks_init(&h, &st);
+        h.witness_chunk = s_witness_chunk;
+        h.witness_verdict = s_witness_verdict;
+        ethapp_session_init(&sess);
+
+        size_t n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_FIRST, TX, 8);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_OK, "a chunk is accepted, got 0x%04x",
+              sw_of(out, olen));
+        CHECK(olen == 2, "and carries no body, got %zu", olen);
+        n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_MORE, TX + 8, 8);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(st.wit_chunks == 2 && st.wit_len == 16,
+              "both chunks reached the hook, %d chunks %zu bytes",
+              st.wit_chunks, st.wit_len);
+        CHECK(memcmp(st.wit, TX, 16) == 0, "in order and unaltered");
+
+        /* An undefined P1 must not be read as FIRST. A host that invents one
+           would otherwise silently restart the bundle. */
+        n = build(apdu, ETHAPP_INS_WITNESS, 0x7f, TX, 8);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_WRONG_DATA,
+              "an unknown P1 is refused, got 0x%04x", sw_of(out, olen));
+        CHECK(st.wit_chunks == 2, "and reached no hook, %d", st.wit_chunks);
+        printf("  ok   chunks accumulate in order; an unknown P1 is refused\n");
+
+        /* The verdict: a body, then the status, and nothing simulated by it. */
+        n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_VERDICT, NULL, 0);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_OK, "answered, got 0x%04x", sw_of(out, olen));
+        CHECK(olen == 78, "76 body bytes + status, got %zu", olen);
+        CHECK(out[0] == 0 && out[9] == 0x42, "the body is the hook's, not zeros");
+        CHECK(st.verdict_calls == 1, "asked once, %d", st.verdict_calls);
+        CHECK(st.wit_chunks == 2,
+              "and asking does not feed the accumulator, %d", st.wit_chunks);
+        printf("  ok   the verdict reports and does not accumulate\n");
+
+        /* A buffer too small for the body must fail as a refusal, not a
+           partial answer a host would read as a verdict. */
+        uint8_t tiny[40];
+        n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_VERDICT, NULL, 0);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, tiny, sizeof tiny, &olen) == 0,
+              "handled");
+        CHECK(sw_of(tiny, olen) == SW_WRONG_DATA,
+              "too small to answer is a refusal, got 0x%04x", sw_of(tiny, olen));
+        CHECK(olen == 2, "with no body, got %zu", olen);
+        printf("  ok   an answer that does not fit is refused, not truncated\n");
     }
 
     printf("---\nethapp: %s (%d failures)\n", fails ? "FAIL" : "PASS", fails);

@@ -67,6 +67,17 @@
    nobody is signing, which is worse than showing no effect at all. */
 #define ETHAPP_INS_WITNESS       0xf0
 
+/* P1 for 0xf0. FIRST/MORE carry bundle bytes; VERDICT carries none and asks
+   instead what the LAST simulation decided -- the status the screen was drawn
+   from, and the counts behind it.
+
+   This exists because the screen is the only place that answer appears, and a
+   screen cannot be read by a test. Without it, "the device simulated this"
+   rests on a photograph. It reports, it does not decide: the bytes come from
+   a SimResult the device has already finished acting on, so a host that lies
+   about them changes nothing the user saw. */
+#define ETHAPP_P1_VERDICT   0x40
+
 /* P1 for 0x0C. */
 /* 0x0c selects its variant with P2; P1 is always zero. Named for what they
    are rather than for P1, because getting this backwards turns a
@@ -145,6 +156,10 @@ typedef struct {
        of a command most hosts never send. Optional: a null pointer here makes
        0xf0 report "instruction not supported", which is the truth. */
     int (*witness_chunk)(void *ctx, int first, const uint8_t *data, size_t len);
+
+    /* What the last simulation decided. Writes at most `cap` bytes and sets
+       `*len`; returns 0 on success. Optional, like witness_chunk. */
+    int (*witness_verdict)(void *ctx, uint8_t *out, size_t cap, size_t *len);
 
     /* Ask the user to approve signing. `raw` is the complete transaction as
        the host sent it. Return non-zero to approve.

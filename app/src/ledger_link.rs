@@ -28,6 +28,7 @@ struct EthHooks {
     confirm_typed_hashes: extern "C" fn(*mut c_void, *const u8, *const u8,
                                         *const u32, u32) -> i32,
     witness_chunk: extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32,
+    witness_verdict: extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> i32,
     confirm_tx: extern "C" fn(*mut c_void, *const u8, usize, *const u32, u32) -> i32,
     ctx: *mut c_void,
 }
@@ -111,6 +112,12 @@ struct Ctx {
     /// goes -- a truncated proof is not a weaker proof, it is a different
     /// one.
     witness_want: usize,
+
+    /// What the last simulation decided, in the fixed wire layout of
+    /// `sim::encode_verdict`. Set when the effect is rendered and kept
+    /// afterwards: it is the record of a screen the user has already seen,
+    /// which is exactly why it outlives the bundle it came from.
+    verdict: Option<[u8; crate::sim::VERDICT_LEN]>,
     /// A second connection to the USB server, for answering the host's
     /// heartbeat from inside a confirmation. The serving loop keeps its own;
     /// sharing one would mean borrowing `Ctx` across `ethapp_handle`, which
@@ -534,6 +541,30 @@ fn group_thousands(n: u64) -> String {
     out
 }
 
+/// What the last simulation decided, from 0xf0 with P1=VERDICT.
+///
+/// Read-only and side-effect free: it reports a decision the device has
+/// already made and already shown. A host cannot use it to ask for a
+/// simulation, only to find out what one concluded -- which is the difference
+/// between an observation and a second opinion.
+extern "C" fn hook_witness_verdict(ctx: *mut c_void, out: *mut u8,
+                                   cap: usize, len: *mut usize) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    let v = c.verdict.unwrap_or_else(|| {
+        let mut none = [0u8; crate::sim::VERDICT_LEN];
+        none[0] = crate::sim::VERDICT_NONE;
+        none
+    });
+    if cap < v.len() {
+        return -1;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len());
+        *len = v.len();
+    }
+    0
+}
+
 /// One chunk of a witness bundle, from 0xf0.
 ///
 /// Accumulates and nothing else. The bytes are not verified here and are not
@@ -636,8 +667,15 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                         if r.reverted != 0 { "REVERTED" } else { "success" },
                         r.gas_used, r.n_sload, r.n_sstore, r.n_logs, r.n_calls, r.max_depth);
                 }
+                c.verdict = Some(crate::sim::encode_verdict(status, &r));
                 Some((status, r))
             };
+            if view.data_len == 0 {
+                // A transfer is not simulated, and saying "status 0" for one
+                // would be a lie of exactly the kind this command exists to
+                // prevent. Nothing ran, so nothing is reported.
+                c.verdict = None;
+            }
             // Used, so gone. A bundle must never be able to appear
             // beside a second, different signature -- the same reason
             // `pending_safe_tx` is taken rather than borrowed.
@@ -729,6 +767,7 @@ pub fn serve(seed: wallet::Seed, panel: PanelLink,
         pending_safe_tx: None,
         witness: Vec::new(),
         witness_want: 0,
+        verdict: None,
         usb: usb_bao1x::UsbHid::new(),
         ping_reasm,
         ping_out: vec![0u8; 64],
@@ -742,6 +781,7 @@ pub fn serve(seed: wallet::Seed, panel: PanelLink,
         confirm_address: hook_confirm_address,
         confirm_typed_hashes: hook_confirm_typed_hashes,
         witness_chunk: hook_witness_chunk,
+        witness_verdict: hook_witness_verdict,
         confirm_tx: hook_confirm_tx,
         ctx: &mut ctx as *mut Ctx as *mut c_void,
     };

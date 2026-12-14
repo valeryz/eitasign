@@ -110,6 +110,46 @@ pub fn run(bundle: &[u8], tx: &[u8], sender: &[u8; 20]) -> (SimStatus, SimResult
     (SimStatus::from_raw(rc), out)
 }
 
+/// The bytes 0xf0/P1=VERDICT answers with: what the last simulation decided.
+///
+/// Fixed layout, big-endian, so a host can read it without knowing the
+/// struct. Deliberately NOT a copy of `SimResult` over the wire -- that would
+/// put the 32-bit/64-bit field widths that have already bitten this tree once
+/// onto the wire as well.
+///
+/// byte  0      status, as `SimStatus`, or 0xff if nothing has run
+/// byte  1      1 if the call reverted
+/// bytes 2..10  gas used
+/// 10..18       SLOAD count
+/// 18..26       SSTORE count
+/// 26..34       LOG count
+/// 34..42       CALL count
+/// byte 42      deepest call frame
+/// byte 43      length of the returned data
+/// 44..76       the returned data, zero-padded
+pub const VERDICT_LEN: usize = 76;
+
+pub fn encode_verdict(status: SimStatus, r: &SimResult) -> [u8; VERDICT_LEN] {
+    let mut v = [0u8; VERDICT_LEN];
+    v[0] = status as i32 as u8;
+    v[1] = if r.reverted != 0 { 1 } else { 0 };
+    for (i, n) in [r.gas_used, r.n_sload, r.n_sstore, r.n_logs, r.n_calls]
+        .iter()
+        .enumerate()
+    {
+        v[2 + i * 8..10 + i * 8].copy_from_slice(&n.to_be_bytes());
+    }
+    v[42] = r.max_depth as u8;
+    let n = (r.ret_len as usize).min(32);
+    v[43] = n as u8;
+    v[44..44 + n].copy_from_slice(&r.ret[..n]);
+    v
+}
+
+/// What the device reports before anything has been simulated. A host must be
+/// able to tell "nothing ran" from "it ran and came out at status 0".
+pub const VERDICT_NONE: u8 = 0xff;
+
 /// Keeps the unused-import lint quiet about `c_void` on builds that do not
 /// reach the FFI. Costs nothing and documents that this module is a boundary.
 #[allow(dead_code)]
