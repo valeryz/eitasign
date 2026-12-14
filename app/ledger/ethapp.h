@@ -78,6 +78,24 @@
    about them changes nothing the user saw. */
 #define ETHAPP_P1_VERDICT   0x40
 
+/* "I can serve witnesses." Sent once, with no data.
+ *
+ * The device cannot call a host: USB HID is polled by the host, and the
+ * Ledger transport is strictly request/response, so there is no frame the
+ * device may send unbidden. A callback therefore has to be a REFUSAL the host
+ * knows how to answer -- the device replies SW_WITNESS_NEEDED to a signing
+ * request it has no witness for, the host fetches a witness for exactly those
+ * bytes, pushes it, and asks again.
+ *
+ * Gated on this announcement so a stock Ledger host never meets the new
+ * status. MetaMask and the Safe UI send 0x04 and expect a signature or a
+ * refusal; answering them with a question would break them, and a device that
+ * breaks every existing host in order to be more honest with one is not more
+ * honest, just unusable. Without the announcement the device falls back to
+ * what it did before: show what it can prove from the bytes alone, and say
+ * on-screen that nothing was simulated. */
+#define ETHAPP_P1_ANNOUNCE  0x20
+
 /* P1 for 0x0C. */
 /* 0x0c selects its variant with P2; P1 is always zero. Named for what they
    are rather than for P1, because getting this backwards turns a
@@ -116,6 +134,10 @@
 #define SW_INS_UNSUPPORTED  0x6d00
 #define SW_CLA_UNSUPPORTED  0x6e00
 #define SW_DEVICE_FAILURE   0x6f00
+/* The device wants a witness for THIS transaction before it will show anyone
+   a screen about it. Not an error: the host is being asked a question.
+   See ETHAPP_P1_ANNOUNCE for why a stock host never receives it. */
+#define SW_WITNESS_NEEDED   0x6e10
 
 #define ETHAPP_MAX_PATH   8
 /* A whole transaction, accumulated across chunks. Legacy transfers are ~110
@@ -160,6 +182,16 @@ typedef struct {
     /* What the last simulation decided. Writes at most `cap` bytes and sets
        `*len`; returns 0 on success. Optional, like witness_chunk. */
     int (*witness_verdict)(void *ctx, uint8_t *out, size_t cap, size_t *len);
+
+    /* The host says it can serve witnesses. Optional. */
+    void (*witness_announce)(void *ctx);
+
+    /* Does this transaction need a witness the device does not have?
+       Non-zero means confirm_tx would have to show an unsimulated screen and
+       the host has announced it can do better, so 0x04 answers
+       SW_WITNESS_NEEDED instead of asking the user. Optional: without it, the
+       device never asks for anything. */
+    int (*witness_wanted)(void *ctx, const uint8_t *raw, size_t len);
 
     /* Ask the user to approve signing. `raw` is the complete transaction as
        the host sent it. Return non-zero to approve.

@@ -253,6 +253,14 @@ static int cmd_witness(const EthHooks *h, uint8_t p1,
                        const uint8_t *data, uint16_t dlen,
                        uint8_t *out, size_t out_cap, size_t *out_len)
 {
+    if (p1 == ETHAPP_P1_ANNOUNCE) {
+        if (!h->witness_announce)
+            return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
+        if (dlen != 0)
+            return status_only(out, out_cap, out_len, SW_WRONG_LENGTH);
+        h->witness_announce(h->ctx);
+        return status_only(out, out_cap, out_len, SW_OK);
+    }
     if (p1 == ETHAPP_P1_VERDICT) {
         size_t n = 0;
         if (!h->witness_verdict)
@@ -315,6 +323,17 @@ static int cmd_sign_712_hashes(const EthHooks *h,
    is produced and one place that asks the person first. */
 static int sign_accumulated(EthSession *s, const EthHooks *h,
                             uint8_t *out, size_t out_cap, size_t *out_len) {
+    /* The callback. Before anyone is shown anything: a host that said it can
+       serve witnesses is asked for one rather than being handed a signature
+       over bytes nobody could examine.
+
+       The session is KEPT, not cleared -- the host is expected to come back
+       with a witness and ask again, and making it re-send a transaction it
+       already sent would be a worse protocol for no gain. Nothing has been
+       shown and nothing signed, so there is no consent to invalidate. */
+    if (h->witness_wanted && h->witness_wanted(h->ctx, s->tx, s->tx_len))
+        return status_only(out, out_cap, out_len, SW_WITNESS_NEEDED);
+
     if (!h->confirm_tx || !h->confirm_tx(h->ctx, s->tx, s->tx_len,
                                          s->path, s->path_len)) {
         ethapp_session_init(s);

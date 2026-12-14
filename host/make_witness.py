@@ -94,6 +94,14 @@ def parse_args(argv):
     ap.add_argument("--to", help="recipient address; omit for a creation")
     ap.add_argument("--value", default="0", help="wei, or e.g. 0.01eth")
     ap.add_argument("--data", default="0x", help="calldata, hex")
+    ap.add_argument("--tx", dest="tx_raw", metavar="HEX",
+                    help="build a witness for EXACTLY these transaction bytes "
+                         "(a type-2 envelope, as a device was asked to sign "
+                         "them). The bytes go into the bundle verbatim, so "
+                         "the device's byte-equality check cannot fail for a "
+                         "re-encoding difference -- which is the whole point "
+                         "of taking them rather than rebuilding them from "
+                         "fields.")
     ap.add_argument("--from-tx", metavar="HASH",
                     help="take from/to/value/data from an existing "
                          "transaction, and anchor at its parent block")
@@ -294,6 +302,33 @@ def fetch_account(rpc, addr, keys, number_hex, state_root, verbose):
 
 # ------------------------------------------------------- the candidate tx ----
 
+def parse_type2(hexstr):
+    """The fields of a type-2 envelope, as the device will read them.
+
+    Not a decoder for the device's benefit -- the device has its own, which
+    proves its reading by re-encoding. This one exists so the producer knows
+    which accounts to fetch proofs for, and so the fee and nonce fields do not
+    have to be guessed when the exact bytes are already in hand.
+    """
+    raw = bytes.fromhex(hexstr[2:] if hexstr.startswith("0x") else hexstr)
+    if not raw or raw[0] != 0x02:
+        raise Refusal("only a type-2 (EIP-1559) envelope can be carried; "
+                      "these bytes start with 0x%02x" % (raw[0] if raw else 0))
+    f = rlp.decode(raw[1:])
+    if not isinstance(f, list) or len(f) < 9:
+        raise Refusal("a type-2 payload is a list of at least 9 items, got %r"
+                      % (type(f).__name__,))
+    n = lambda b: int.from_bytes(b, "big") if b else 0
+    return {
+        "raw": raw,
+        "chain_id": n(f[0]), "nonce": n(f[1]),
+        "priority": n(f[2]), "max_fee": n(f[3]), "gas": n(f[4]),
+        "to": "0x" + f[5].hex() if f[5] else None,
+        "value": n(f[6]), "data": "0x" + f[7].hex(),
+        "acl": [(e[0], list(e[1])) for e in f[8]],
+    }
+
+
 def tx_bytes(chain_id, nonce, priority_fee, max_fee, gas, to, value, data,
              acl):
     """0x02 ‖ rlp([...]) — the EIP-1559 signing payload.
@@ -402,6 +437,17 @@ def produce(args):
                       % (chain_id, args.chain_id))
 
     sender, to, value, data = args.sender, args.to, args.value, args.data
+    given = None
+    if args.tx_raw:
+        given = parse_type2(args.tx_raw)
+        if given["chain_id"] != chain_id:
+            raise Refusal("these bytes are for chain %d, the node is on %d"
+                          % (given["chain_id"], chain_id))
+        to, value, data = given["to"], given["value"], given["data"]
+        if not sender:
+            raise Refusal("--tx needs --from: a transaction names its sender "
+                          "only through the signature, so the bytes cannot "
+                          "say who will sign them")
     block_spec = args.block or "latest"
     chain_tx = None
     if args.from_tx:
@@ -537,8 +583,17 @@ def produce(args):
         log("candidate transaction built with an EMPTY access list (%d entries "
             "dropped); the proofs still cover them" % len(tx_acl))
         tx_acl = []
-    raw_tx = tx_bytes(chain_id, nonce, priority, max_fee, gas, to_addr, value,
-                      data, tx_acl)
+    if given is not None:
+        # Verbatim. The device compares the bundle's candidate transaction to
+        # the bytes it was asked to sign BYTE FOR BYTE, so rebuilding them
+        # from fields here would put a re-encoding difference between the two
+        # and turn a correct witness into a refusal.
+        raw_tx = given["raw"]
+        nonce, priority = given["nonce"], given["priority"]
+        max_fee, gas = given["max_fee"], given["gas"]
+    else:
+        raw_tx = tx_bytes(chain_id, nonce, priority, max_fee, gas, to_addr, value,
+                          data, tx_acl)
     # The device re-encodes from fields and compares (wit_tx_crosscheck), so
     # these bytes are only useful if they are canonical: anything a decoder
     # would normalise would show up there as a mismatch.

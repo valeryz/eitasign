@@ -29,6 +29,8 @@ struct EthHooks {
                                         *const u32, u32) -> i32,
     witness_chunk: extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32,
     witness_verdict: extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> i32,
+    witness_announce: extern "C" fn(*mut c_void),
+    witness_wanted: extern "C" fn(*mut c_void, *const u8, usize) -> i32,
     confirm_tx: extern "C" fn(*mut c_void, *const u8, usize, *const u32, u32) -> i32,
     ctx: *mut c_void,
 }
@@ -118,6 +120,23 @@ struct Ctx {
     /// afterwards: it is the record of a screen the user has already seen,
     /// which is exactly why it outlives the bundle it came from.
     verdict: Option<[u8; crate::sim::VERDICT_LEN]>,
+
+    /// The host has said it can serve witnesses, so the device may ask it for
+    /// one instead of showing an unexamined transaction. Sticky for the life
+    /// of the session: a host does not stop being able to serve witnesses
+    /// between two transactions, and re-announcing before every signature
+    /// would be a round trip for nothing.
+    host_serves_witnesses: bool,
+
+    /// Which transaction the device has been asking about, and how often.
+    ///
+    /// Keyed by hash so the count belongs to the BYTES, not to the session: a
+    /// host that announces and then never delivers cannot keep the device
+    /// asking forever, and a host that moves on to a different transaction
+    /// gets a fresh count rather than inheriting the last one's exhaustion.
+    /// Past the limit the device shows what it can prove from the bytes
+    /// alone, which is the behaviour it had before any of this existed.
+    asked_about: Option<([u8; 32], u32)>,
     /// A second connection to the USB server, for answering the host's
     /// heartbeat from inside a confirmation. The serving loop keeps its own;
     /// sharing one would mean borrowing `Ctx` across `ethapp_handle`, which
@@ -625,6 +644,52 @@ fn group_thousands(n: u64) -> String {
     out
 }
 
+/// The most times the device will ask one host for a witness for one
+/// transaction before giving up and showing what it can prove unaided.
+const WITNESS_ASK_LIMIT: u32 = 2;
+
+/// The host says it can serve witnesses, from 0xf0 with P1=ANNOUNCE.
+extern "C" fn hook_witness_announce(ctx: *mut c_void) {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    if !c.host_serves_witnesses {
+        log::info!("ledger: the host says it can serve witnesses");
+    }
+    c.host_serves_witnesses = true;
+}
+
+/// Should 0x04 answer with a question instead of a signature?
+///
+/// Only when all of: the host offered, the device has no witness in hand, the
+/// transaction is one a witness would actually tell us something about, and
+/// we have not already asked about these bytes too many times.
+///
+/// Deliberately asks nothing of the user and changes no state the user can
+/// see. It is a routing decision made before consent is sought, not a part of
+/// consent.
+extern "C" fn hook_witness_wanted(ctx: *mut c_void, raw: *const u8, len: usize) -> i32 {
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    if !c.host_serves_witnesses || !c.witness.is_empty() {
+        return 0;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(raw, len) };
+    let mut h = [0u8; 32];
+    unsafe { eita_keccak256(bytes.as_ptr(), bytes.len(), h.as_mut_ptr()) };
+
+    let asked = match c.asked_about {
+        Some((seen, n)) if seen == h => n,
+        _ => 0,
+    };
+    if asked >= WITNESS_ASK_LIMIT {
+        log::warn!("ledger: asked for a witness {asked} times and got none; showing \
+                    what can be proved from the bytes alone");
+        return 0;
+    }
+    c.asked_about = Some((h, asked + 1));
+    log::info!("ledger: no witness for this transaction; asking the host (attempt {})",
+               asked + 1);
+    1
+}
+
 /// What the last simulation decided, from 0xf0 with P1=VERDICT.
 ///
 /// Read-only and side-effect free: it reports a decision the device has
@@ -874,6 +939,8 @@ pub fn serve(seed: wallet::Seed, panel: PanelLink,
         witness: Vec::new(),
         witness_want: 0,
         verdict: None,
+        host_serves_witnesses: false,
+        asked_about: None,
         usb: usb_bao1x::UsbHid::new(),
         ping_reasm,
         ping_out: vec![0u8; 64],
@@ -888,6 +955,8 @@ pub fn serve(seed: wallet::Seed, panel: PanelLink,
         confirm_typed_hashes: hook_confirm_typed_hashes,
         witness_chunk: hook_witness_chunk,
         witness_verdict: hook_witness_verdict,
+        witness_announce: hook_witness_announce,
+        witness_wanted: hook_witness_wanted,
         confirm_tx: hook_confirm_tx,
         ctx: &mut ctx as *mut Ctx as *mut c_void,
     };

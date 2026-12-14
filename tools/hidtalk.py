@@ -268,7 +268,22 @@ def cmd_version(dev):
     print(" flags %s" % data[i + 1:].hex() if i < len(data) else "")
 
 
-def cmd_address(dev, path="m/44'/60'/0'/0/0", display=False):
+class _WitnessNeeded:
+    """The device's answer to "sign this" when it wants a witness first.
+
+    A distinct object rather than None or an exception: it is not a failure
+    and not a refusal, it is a question, and a caller that cannot tell those
+    apart will either give up or retry forever. See tools/witnessd.py.
+    """
+    def __repr__(self):
+        return "<the device wants a witness for these bytes>"
+
+
+WITNESS_NEEDED = _WitnessNeeded()
+SW_WITNESS_NEEDED = 0x6E10
+
+
+def cmd_address(dev, path="m/44'/60'/0'/0/0", display=False, quiet=False):
     p = path_bytes(path)
     sw, data = dev.exchange(bytes([0xE0, 0x02, 1 if display else 0, 0, len(p)]) + p)
     if sw != 0x9000:
@@ -287,7 +302,8 @@ def cmd_address(dev, path="m/44'/60'/0'/0/0", display=False):
         print("GetAddress reply is not an address: %d bytes, %s" % (len(data), data.hex()))
         return None
     addr = "0x" + raw.decode("ascii")
-    print("%s -> %s  (pubkey %d bytes)" % (path, addr, pk_len))
+    if not quiet:
+        print("%s -> %s  (pubkey %d bytes)" % (path, addr, pk_len))
     return addr
 
 
@@ -495,7 +511,8 @@ def bundle_tx(bundle):
     return bundle[start:start + tx_len]
 
 
-def cmd_sign(dev, tx_hex, path="m/44'/60'/0'/0/0", store=False):
+def cmd_sign(dev, tx_hex, path="m/44'/60'/0'/0/0", store=False,
+             allow_witness_request=False):
     tx = bytes.fromhex(tx_hex.replace("0x", "", 1).replace(" ", ""))
     body = path_bytes(path) + tx
     p2 = 0x01 if store else 0x00
@@ -530,6 +547,11 @@ def cmd_sign(dev, tx_hex, path="m/44'/60'/0'/0/0", store=False):
               % (i + 1, len(offs), p1, len(chunk), sw,
                  " data(%d)" % len(data) if data else "",
                  (time.monotonic() - t0) * 1000))
+        if sw == SW_WITNESS_NEEDED and allow_witness_request:
+            # Not a refusal: the device is asking for a witness for exactly
+            # these bytes and keeping the transaction while it waits. Nothing
+            # has been shown and nothing signed.
+            return WITNESS_NEEDED
         if sw != 0x9000:
             print("refused at offset %d" % off)
             return None
