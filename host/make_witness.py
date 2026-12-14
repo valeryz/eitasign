@@ -116,6 +116,16 @@ def parse_args(argv):
                     help="with --block latest, restart at a fresh block this "
                          "many times if the node's state window closes while "
                          "fetching (default 3)")
+    ap.add_argument("--no-access-list", action="store_true",
+                    help="build the candidate transaction with an EMPTY access "
+                         "list. The discovered list is still used to fetch "
+                         "proofs; it is only left out of the transaction "
+                         "itself. The device's decoder refuses a non-empty "
+                         "one (app/wallet/txdecode.h), and most wallets do not "
+                         "send one, so this is the shape a device actually "
+                         "meets. It changes gas: access-list entries are "
+                         "pre-warmed, so a simulation of this transaction "
+                         "charges cold prices for the first touch of each.")
     ap.add_argument("--out", required=True, help="bundle file to write")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args(argv)
@@ -523,6 +533,10 @@ def produce(args):
                 % (args.from_tx, chain_tx.get("type")))
         nonce, priority, max_fee, gas = tx_params(rpc, args, block,
                                                   sender_account, acl_result)
+    if args.no_access_list and tx_acl:
+        log("candidate transaction built with an EMPTY access list (%d entries "
+            "dropped); the proofs still cover them" % len(tx_acl))
+        tx_acl = []
     raw_tx = tx_bytes(chain_id, nonce, priority, max_fee, gas, to_addr, value,
                       data, tx_acl)
     # The device re-encodes from fields and compares (wit_tx_crosscheck), so

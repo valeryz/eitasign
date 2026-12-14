@@ -105,3 +105,18 @@ build:
 
 clean:
 	rm -rf build
+
+# The join: the real engine, the real witness layer, a real bundle. This is
+# the firmware's own path, run on a workstation so a failure here is a code
+# failure and not a flashing one.
+ASM_NATIVE := $(EVM)/handlers.S
+sim: build/sim_check
+	@echo "run: build/sim_check <bundle.wit> [sender]"
+
+build/sim_check: sim_check.c wit_sim.c wit_host.c wit_create.c $(SRCS) \
+                 $(ENGINE_SRCS) $(ASM_NATIVE) ../wallet/txdecode.c wit_tx.c \
+                 $(LEANC)/keccak.c | build
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -I../wallet -o $@ sim_check.c wit_sim.c \
+	  wit_host.c wit_create.c $(SRCS) $(ENGINE_SRCS) $(ASM_NATIVE) \
+	  ../wallet/txdecode.c wit_tx.c \
+	  $(LEANC)/keccak.c

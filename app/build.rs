@@ -131,6 +131,14 @@ fn build_wallet(engine: &PathBuf, c: &PathBuf, lean_c: &PathBuf) {
         // layer: one encoder, so what is displayed and what is signed cannot
         // come from two.
         .file(PathBuf::from("host").join("wit_tx.c"))
+        // The witness layer: a bundle the device CHECKS rather than trusts
+        // (wit_verify walks every Merkle proof against the block's state
+        // root), and the host interface the engine reads state through.
+        .file(PathBuf::from("host").join("witness.c"))
+        .file(PathBuf::from("host").join("wit_verify.c"))
+        .file(PathBuf::from("host").join("wit_mpt.c"))
+        .file(PathBuf::from("host").join("wit_host.c"))
+        .file(PathBuf::from("host").join("wit_create.c"))
         .file(secp.join("src/secp256k1.c"))
         .file(secp.join("src/precomputed_ecmult.c"))
         .file(secp.join("src/precomputed_ecmult_gen.c"));

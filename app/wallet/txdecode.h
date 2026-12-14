@@ -31,6 +31,7 @@
 #define EITA_WALLET_TXDECODE_H
 #include <stdint.h>
 #include "txsign.h"
+#include "wit_tx.h"
 
 typedef enum {
     TXDEC_OK = 0,
@@ -59,6 +60,14 @@ TxDecStatus eita_tx_decode(const uint8_t *raw, uint32_t len, EitaTxView *view);
    and is meaningful only on TXDEC_E_MISMATCH. */
 TxDecStatus eita_tx_decode_ex(const uint8_t *raw, uint32_t len,
                               EitaTxView *view, TxDecDiag *diag);
+
+/* The same, also handing back the decoded fields as the encoder's own struct,
+   for a caller that has to EXECUTE the transaction rather than show it.
+   `out_tx->data` points into `raw`: it is not copied, and `raw` must outlive
+   the use. Meaningful only on TXDEC_OK. */
+TxDecStatus eita_tx_decode_full(const uint8_t *raw, uint32_t len,
+                                EitaTxView *view, TxDecDiag *diag,
+                                WitTx *out_tx);
 
 /* A human-readable reason, for the screen. */
 const char *eita_tx_decode_reason(TxDecStatus st);

@@ -118,6 +118,12 @@ TxDecStatus eita_tx_decode(const uint8_t *raw, uint32_t len, EitaTxView *view) {
 
 TxDecStatus eita_tx_decode_ex(const uint8_t *raw, uint32_t len,
                               EitaTxView *view, TxDecDiag *diag) {
+    return eita_tx_decode_full(raw, len, view, diag, NULL);
+}
+
+TxDecStatus eita_tx_decode_full(const uint8_t *raw, uint32_t len,
+                                EitaTxView *view, TxDecDiag *diag,
+                                WitTx *out_tx) {
     if (diag) { diag->reenc_len = 0; diag->first_diff = 0; }
     memset(view, 0, sizeof *view);
     if (len < 2 || raw[0] != WIT_TX_EIP1559) return TXDEC_E_TYPE;
@@ -211,5 +217,10 @@ TxDecStatus eita_tx_decode_ex(const uint8_t *raw, uint32_t len,
         memcpy(view->selector, t.data, 4);
         view->has_selector = 1;
     }
+    // `t.data` points INTO `raw`, so the caller keeps `raw` alive for as long
+    // as it uses this. Copying it instead would need a buffer the size of the
+    // largest calldata, which is the thing the cross-check above exists to
+    // make unnecessary.
+    if (out_tx) *out_tx = t;
     return TXDEC_OK;
 }
