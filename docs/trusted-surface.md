@@ -433,3 +433,51 @@ transaction and should stay that way until the keystore is provisioned.
    forms, per `docs/sail-traceability-plan.md`.
 3. **More real proof vectors** (item 6) — a deeper trie, an extension node from
    real data, a second chain. Cheap now that the harness exists.
+
+## On-device simulation does not work yet (2026-12-14)
+
+`eita_sim_run` runs correctly on the host — `app/host/build/sim_check` executes a
+real Sepolia witness, agrees with `eth_call` byte for byte, and does so from a
+clean clone. On the board it kills the application process. Reproduced three
+times across two flashes of `4a1858b00805`:
+
+- the witness transport is sound at both sizes tried: 11,558 bytes in 46 chunks
+  (636 ms) and 37,725 bytes in 148 chunks (2,072 ms), and the device answers
+  `GetAppAndVersion` after each;
+- the sign that follows never replies, and the device answers nothing
+  afterwards;
+- no panic reaches the log — but see below, the log was not reachable at all
+  during these runs, so that is not evidence of a silent death.
+
+**Ruled out.** Process memory: the image loads and runs with `.bss` at 308,676
+bytes including the 254,440-byte rig, and the engine self-test passes on-chip.
+Stack depth: no frame in the simulation path exceeds 400 bytes in the built
+image. Unlowered opcodes: `c/rv32/unlowered.c` is empty and
+`Lower.no_uncovered_handlers` holds with the set empty, so the CALL family is
+not hitting a stub.
+
+**The leading suspect, unconfirmed.** `EITA_PTR` makes each `EvmState` pointer
+field a union with a `uint64_t`, so the field is eight bytes while an rv32
+pointer is four. `wit_sim.c` assigns `s->stack`, `s->memory`, `s->jumpdests`
+and `s->calldata` as plain pointers. On LP64 that fills the field; on ILP32 it
+fills half of it and the engine reads the rest from whatever was there. The
+static rig is zero-initialised at load, which would mask this on a first call,
+so if this is the cause the exact mechanism still needs finding. **This is the
+same shape as the `put_long_len` shift bug fixed earlier the same day: correct
+at 64 bits, wrong at 32, invisible to every host test.** It is the second time
+that shape has cost a day, which is the argument for the rv32 harness rather
+than for another guess.
+
+**What would settle it** is running the wallet and witness tests at the
+device's width. `qemu-system-riscv32` is installed; the `rv32` make target only
+compiles today, and `riscv64-elf-gcc` has no newlib, so a freestanding runtime
+(start, a mini-printf over the virt UART, exit) is needed first. A host test
+cannot see a width the host does not have.
+
+**A second obstacle, logistical.** When the board is started with the `boot`
+command on boot1's console, boot1 reports `Console moved to USB serial` and
+nothing from the application reaches UART2 thereafter — not even log lines
+known to fire, such as the one confirming a completed witness. Every successful
+log capture has followed a power-on boot instead. The board's `bootwait`
+setting is what forces the console route; turning it off should restore both
+automatic boot and the log.
