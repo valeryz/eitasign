@@ -89,19 +89,53 @@ already has it, pass `--from 0x…`.
 
 Three things worth knowing:
 
-* If no daemon is listening, the first signature of a session pays a
-  four-second wait and then gives up on the channel until the app restarts.
-  Making every signature slower to accommodate a daemon that might appear
-  would be a worse device.
+* If no daemon is listening the device does not wait at all. It waits only
+  when it has heard a heartbeat in the last two seconds, so a signature with
+  nobody on the channel costs nothing, and a daemon started *after* the app is
+  still found, within half a second.
 * A host that announced (`witnessd serve`, `witnessd sign`) is asked over HID
   instead — one round trip beats a wait on a channel that may have nobody on
   it. Serial is the fallback for hosts that cannot be asked at all.
-* The daemon writes padding after each frame. That is not decoration: the USB
-  service hands a parked listener what has queued only when the *next* serial
-  interrupt arrives, and `serial_flush()`, which exists to force it, panics
-  the service instead — its handler copies into a zero-length `Vec` with
-  `copy_from_slice` while the interrupt path beside it correctly uses
-  `extend_from_slice`. An upstream bug, worked around rather than relied on.
+* **The bundle is sent one acknowledged chunk at a time, and that is not
+  politeness — this channel loses bursts.** `services/usb-bao1x`'s interrupt
+  handler reads each packet into `usb.serial_rx`, *one* buffer shared with the
+  main loop, and notifies it with `try_send_message(..).ok()`. Nothing
+  synchronises the two, and the notification is dropped outright when the
+  server's queue is full, so a second packet arriving before the main loop has
+  copied the first overwrites it. An 8-byte heartbeat every 500 ms always
+  worked while a 38 KB bundle vanished entirely; writing it in 512-byte pieces
+  4 ms apart changed nothing, because each piece is still eight packets back
+  to back.
+
+  So the daemon announces a length (`EWS1`), sends one chunk (`EWC1`) and
+  waits for the device's receipt (`EWA1`) before the next. The receipt is sent
+  after `serial_wait_binary` has returned — after the main loop has copied the
+  bytes out of that shared buffer — so it proves the hazard has passed rather
+  than merely pacing the sender. A chunk may be a whole packet, and
+  `SERIAL_MAX_PACKET_SIZE` here is 512, so a 38 KB bundle is about 80 round
+  trips.
+
+  The receipt carries a **count**, not an index, so a sender resumes from
+  exactly where the device got to with no window on either side. Every chunk
+  carries its **offset**, because a lost receipt makes the daemon resend a
+  chunk the device already has — without the offset it would be appended twice
+  and the bundle would be quietly wrong, which is much worse than a transfer
+  that fails.
+
+  `serial_flush()` would be the honest fix and still cannot be used: its
+  handler copies into a zero-length `Vec` with `copy_from_slice` while the
+  interrupt path beside it correctly uses `extend_from_slice`, so it panics
+  the USB service rather than flushing it. Both are upstream bugs, worked
+  around rather than relied on.
+
+The framing is tested on both sides, because two framers that disagree by one
+byte fail as a hang:
+
+```sh
+rustc --test --edition 2021 -o /tmp/witness_frame app/src/witness_frame.rs
+/tmp/witness_frame                      # 14 checks, the device's half
+python3 -I tools/test_framing.py        # 23 checks, the daemon's half
+```
 
 ## Why this needed a second channel at all
 
