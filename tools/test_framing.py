@@ -101,5 +101,33 @@ check("a receipt with the wrong payload size is refused", w.take_ack(a), 7)
 a = bytearray(w.MAGIC_HERE + (0).to_bytes(4, "big"))
 check("a hello alone is not a receipt", w.take_ack(a), None)
 
+
+# --- the frames the daemon sends ----------------------------------------
+#
+# Spelled out byte for byte rather than by calling the builders' own
+# arithmetic, because the mistake this layout invites is writing a payload
+# where the LENGTH belongs -- and it does not fail as an error. The device
+# read the announcement's total as a length and waited for 38866 bytes that
+# were never coming, which looked exactly like a daemon that sent nothing.
+
+check("an announcement is magic, length 4, then the total",
+      bytes(w.start_frame(38866)),
+      b"EWS1" + b"\x00\x00\x00\x04" + b"\x00\x00\x97\xd2")
+check("  and is 12 bytes, not 8", len(w.start_frame(38866)), 12)
+
+check("a chunk is magic, length, offset, bytes",
+      bytes(w.chunk_frame(480, b"abc")),
+      b"EWC1" + b"\x00\x00\x00\x07" + b"\x00\x00\x01\xe0" + b"abc")
+check("  its length covers the offset",
+      int.from_bytes(w.chunk_frame(0, b"x" * 480)[4:8], "big"), 484)
+check("  and a full chunk still fits one 512-byte packet",
+      len(w.chunk_frame(0, b"x" * 480)) <= 512, True)
+
+# The device parses every frame the same way: magic, length, payload. If the
+# daemon's frames do not satisfy that shape, nothing downstream can.
+for name, f in [("announcement", w.start_frame(1)), ("chunk", w.chunk_frame(0, b"z"))]:
+    check("the %s declares its own payload length" % name,
+          int.from_bytes(f[4:8], "big"), len(f) - 8)
+
 print("---\n%d ok, %d failed" % (ok, fail))
 sys.exit(1 if fail else 0)

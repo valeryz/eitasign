@@ -85,6 +85,20 @@ pub fn take_frame(acc: &mut Vec<u8>) -> Option<Frame> {
             acc.drain(..4); // past this magic, so the hunt can continue
             continue;
         }
+        // A frame whose length cannot be right for its kind is rejected HERE,
+        // before waiting for a body that size. Waiting first is what wedged
+        // the channel: a daemon that wrote `EWS1` and the total with no
+        // length field in between had the total read as the length, and the
+        // device sat waiting for 38874 bytes that were never coming -- with
+        // every heartbeat since queueing up behind the incomplete frame,
+        // where `take_frame` could not see it. The device went quiet and
+        // looked broken.
+        if (&kind == MAGIC_START && len != 4) || (&kind == MAGIC_HELLO && len != 0) {
+            frame_warn!("witness: a {} frame cannot be {len} bytes; resynchronising",
+                        core::str::from_utf8(&kind).unwrap_or("?"));
+            acc.drain(..4);
+            continue;
+        }
         if acc.len() < 8 + len {
             return None;
         }
@@ -94,15 +108,9 @@ pub fn take_frame(acc: &mut Vec<u8>) -> Option<Frame> {
         // not empty is some other traffic that happens to start with those
         // four bytes, and is dropped rather than guessed at.
         if &kind == MAGIC_HELLO {
-            if len == 0 {
-                return Some(Frame::Hello);
-            }
-            continue;
+            return Some(Frame::Hello);
         }
         if &kind == MAGIC_START {
-            if len != 4 {
-                continue; // not a start, whatever else it is
-            }
             let n = u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
             if n == 0 || n > MAX_BUNDLE {
                 frame_warn!("witness: a daemon announced {n} bytes; refusing it");

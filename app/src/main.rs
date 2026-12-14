@@ -10,6 +10,7 @@
 //! runtime hooks (c/rv32/README.md) and the gas-overflow trap.
 
 mod buttons;
+mod effect_choice;
 mod hal;
 mod ledger_link;
 mod panel;

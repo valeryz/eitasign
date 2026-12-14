@@ -331,11 +331,16 @@ where
         Effect::ValueTransfer => {
             y = field(d, y, "EFFECT", "A TRANSFER")?;
             y += 2;
+            // Not "there is no contract code to run". Reaching this screen
+            // means nothing was executed, so whether the destination holds
+            // code is precisely what the device does NOT know. Saying it
+            // anyway is the failure this whole project is against.
             for line in [
                 "The amount above moves to the",
-                "address above. Nothing else",
-                "happens: there is no contract",
-                "code to run.",
+                "address above, and no calldata",
+                "is sent. If that address is a",
+                "contract its code also runs;",
+                "that was not checked here.",
             ] {
                 y = label_line(d, y, line)?;
             }
@@ -633,8 +638,10 @@ where
         Effect::ValueTransfer => {
             y = field(d, y, "EFFECT", "A TRANSFER")?;
             y += 2;
-            y = label_line(d, y, "The Safe sends the amount above.")?;
-            y = label_line(d, y, "No contract code runs.")?;
+            y = label_line(d, y, "The Safe sends the amount above")?;
+            y = label_line(d, y, "with no calldata. If the recipient")?;
+            y = label_line(d, y, "is a contract its code also runs;")?;
+            y = label_line(d, y, "that was not checked here.")?;
         }
         Effect::Reverts { reason } => {
             y = field(d, y, "EFFECT", "REVERTS")?;

@@ -1063,18 +1063,32 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                     delta: delta.as_str(),
                 })
                 .collect();
-            let effect = match &sim {
-                None => eita_screens::Effect::ValueTransfer,
+            // What the screen may claim is decided in one pure place, and
+            // tested there -- see app/src/effect_choice.rs for the screen
+            // that made this necessary.
+            let ran = match &sim {
+                None => crate::effect_choice::Ran::No,
                 Some((crate::sim::SimStatus::Ok, r)) if r.reverted != 0 =>
-                    eita_screens::Effect::Reverts {
-                        reason: "the transaction fails; the fee is still charged",
-                    },
-                Some((crate::sim::SimStatus::Ok, _)) =>
+                    crate::effect_choice::Ran::Reverts,
+                Some((crate::sim::SimStatus::Ok, _)) => crate::effect_choice::Ran::Ok,
+                Some(_) => crate::effect_choice::Ran::Failed,
+            };
+            let why = match &sim {
+                None => "no witness reached the device, so nothing was run",
+                Some((status, _)) => status.why(),
+            };
+            let effect = match crate::effect_choice::choose(view.data_len as usize, ran) {
+                crate::effect_choice::Shown::Transfer => eita_screens::Effect::ValueTransfer,
+                crate::effect_choice::Shown::Unsimulated =>
+                    eita_screens::Effect::Unsimulated { why },
+                crate::effect_choice::Shown::Simulated =>
                     eita_screens::Effect::Simulated {
                         changes: &changes, gas_used: &gas_used,
                     },
-                Some((status, _)) =>
-                    eita_screens::Effect::Unsimulated { why: status.why() },
+                crate::effect_choice::Shown::Reverts =>
+                    eita_screens::Effect::Reverts {
+                        reason: "the transaction fails; the fee is still charged",
+                    },
             };
 
             // Before the summary, for the reason given on the SafeTx one.
@@ -1087,16 +1101,10 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                 network: &network,
                 max_fee: &max_fee,
                 call: call.as_deref(),
-                // A transfer's fields ARE its whole meaning — no code runs,
-                // so there is nothing an execution could add and nothing to
-                // warn about. A contract call is the opposite: the fields are
-                // proved but what they do is unknown, which is what the
-                // witness layer and the engine are for.
-                effect: if view.data_len == 0 {
-                    eita_screens::Effect::ValueTransfer
-                } else {
-                    effect
-                },
+                // Already decided, and decided once. Second-guessing it
+                // here from the data length is what produced "A TRANSFER"
+                // for a 68-byte contract call.
+                effect,
             };
             c.panel.show_confirm(&tx, c.dev_key);
         }

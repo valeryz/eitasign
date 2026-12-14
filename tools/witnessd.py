@@ -357,6 +357,28 @@ def take_request(acc):
         return body
 
 
+def start_frame(total):
+    """`EWS1` + length 4 + the total, as the device's take_frame reads it.
+
+    Every frame on this wire is magic, a 4-byte big-endian LENGTH, then that
+    many payload bytes. Writing the total where the length belongs is the one
+    mistake this layout invites, and it costs a transfer that hangs rather
+    than one that errors: the device read 38866 as the length and sat waiting
+    for a frame that was never coming.
+    """
+    return MAGIC_START + (4).to_bytes(4, "big") + total.to_bytes(4, "big")
+
+
+def chunk_frame(offset, data):
+    """`EWC1` + length + the offset + the bytes.
+
+    The offset is inside the payload, so the length covers it: a chunk of n
+    bytes is a frame of n + 4.
+    """
+    return (MAGIC_CHUNK + (len(data) + 4).to_bytes(4, "big")
+            + offset.to_bytes(4, "big") + data)
+
+
 def take_ack(acc):
     """The most recent receipt in `acc`, or None, consuming up to its end.
 
@@ -448,7 +470,7 @@ def send_bundle(fd, bundle, chunk=480, timeout=2.0, log=None):
                 return have
         return None
 
-    write(MAGIC_START + len(bundle).to_bytes(4, "big"))
+    write(start_frame(len(bundle)))
     have = wait_for_ack(time.time() + timeout)
     if have is None:
         raise RuntimeError("the device did not acknowledge the announcement")
@@ -460,8 +482,7 @@ def send_bundle(fd, bundle, chunk=480, timeout=2.0, log=None):
         # resend a chunk the device already has, and without the offset the
         # device would append it twice and assemble a bundle that is quietly
         # wrong. A transfer that fails is much better than that.
-        write(MAGIC_CHUNK + (len(piece) + 4).to_bytes(4, "big")
-              + have.to_bytes(4, "big") + piece)
+        write(chunk_frame(have, piece))
         got = wait_for_ack(time.time() + timeout)
         if got is None or got <= have:
             # Either the chunk or its receipt was lost. Resend from where the
@@ -474,7 +495,7 @@ def send_bundle(fd, bundle, chunk=480, timeout=2.0, log=None):
             # and is waiting for one; resending chunks at it forever would
             # just burn the retry budget.
             if retries % 8 == 0:
-                write(MAGIC_START + len(bundle).to_bytes(4, "big"))
+                write(start_frame(len(bundle)))
                 got = wait_for_ack(time.time() + timeout)
             if got is not None:
                 have = got
