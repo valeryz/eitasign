@@ -9,6 +9,20 @@ LEANC  ?= ../../eita-evm/lean/c
 SECP   ?= ../../eita-evm/vendor/secp256k1
 SECP_A := $(SECP)/build/lib/libsecp256k1.a
 
+# Build the vendored library if it is not there yet. Without this rule a fresh
+# clone gets as far as the first link and stops: the submodule brings the
+# SOURCE, and libsecp256k1.a is a build artifact nobody ships. RECOVERY is the
+# one module this tree needs -- ecdsa_sign_recoverable is how a signature
+# turns into the v byte Ethereum wants -- so the rest stay off and the build
+# stays short.
+$(SECP_A):
+	cmake -S $(SECP) -B $(SECP)/build -DCMAKE_BUILD_TYPE=Release \
+	  -DSECP256K1_ENABLE_MODULE_RECOVERY=ON \
+	  -DSECP256K1_BUILD_BENCHMARK=OFF -DSECP256K1_BUILD_TESTS=OFF \
+	  -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF \
+	  -DSECP256K1_BUILD_CTIME_TESTS=OFF -DSECP256K1_BUILD_EXAMPLES=OFF
+	cmake --build $(SECP)/build -j
+
 CFLAGS ?= -O1 -g -std=c11 -Wall -Wextra -Wno-unused-function \
           -fsanitize=address,undefined -fno-sanitize-recover=all
 INC    := -I. -I$(EVM) -I$(LEANC) -I$(SECP)/include
@@ -55,7 +69,7 @@ bip32: $(BUILD)/test_bip32
 	$(BUILD)/test_bip32
 	$(BUILD)/test_bip32 --derive | python3 -I check-bip32.py
 
-$(BUILD)/test_bip32: bip32.c sha512.c test_bip32.c bip32.h sha512.h | $(BUILD)
+$(BUILD)/test_bip32: bip32.c sha512.c test_bip32.c bip32.h sha512.h $(SECP_A) | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ bip32.c sha512.c test_bip32.c \
 	  $(LEANC)/keccak.c $(SECP_A)
 
@@ -78,7 +92,7 @@ $(BUILD)/test_sign: sign.c bip32.c sha512.c test_sign.c sign.h bip32.h | $(BUILD
 wallet: $(BUILD)/test_wallet
 	$(BUILD)/test_wallet
 
-$(BUILD)/test_wallet: wallet.c sign.c bip32.c sha512.c test_wallet.c wallet.h | $(BUILD)
+$(BUILD)/test_wallet: wallet.c sign.c bip32.c sha512.c test_wallet.c wallet.h $(SECP_A) | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ wallet.c sign.c bip32.c sha512.c \
 	  test_wallet.c $(LEANC)/keccak.c $(SECP_A)
 
@@ -89,7 +103,7 @@ selftest: $(BUILD)/test_wallet_selftest
 	$(BUILD)/test_wallet_selftest
 
 $(BUILD)/test_wallet_selftest: wallet_selftest.c wallet.c sign.c bip32.c sha512.c \
-                               test_wallet_selftest.c | $(BUILD)
+                               test_wallet_selftest.c $(SECP_A) | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) $(DEFS) -o $@ wallet_selftest.c wallet.c sign.c \
 	  bip32.c sha512.c test_wallet_selftest.c $(LEANC)/keccak.c $(SECP_A)
 
@@ -102,7 +116,7 @@ $(BUILD)/test_wallet_selftest: wallet_selftest.c wallet.c sign.c bip32.c sha512.
 txsign: $(BUILD)/test_txsign
 	$(BUILD)/test_txsign
 
-$(BUILD)/test_txsign: txsign.c test_txsign.c txsign.h | $(BUILD)
+$(BUILD)/test_txsign: txsign.c test_txsign.c txsign.h $(SECP_A) | $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -I../host $(DEFS) -o $@ txsign.c test_txsign.c \
 	  ../host/wit_tx.c $(LEANC)/keccak.c
 
