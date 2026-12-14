@@ -286,6 +286,13 @@ def serve(dev, producer, host="127.0.0.1", port=8732):
 
 MAGIC_REQ = b"EWQ1"      # device -> us: here is a transaction, send a witness
 MAGIC_RSP = b"EWR1"      # us -> device: here is the witness
+MAGIC_HELLO = b"EWH1"    # us -> device: somebody is listening
+MAGIC_HERE = b"EWD1"     # device -> us: the device is listening
+
+# Twice a second. The device treats a heartbeat as stale after two seconds, so
+# this tolerates three missed beats -- including those missed while we are busy
+# building a bundle, which takes longer than that.
+HELLO_EVERY_S = 0.5
 
 
 def serial_candidates():
@@ -374,7 +381,20 @@ def send_bundle(fd, bundle):
 
 
 def listen(producer, sender, path=None):
-    """Answer the device's witness requests over serial, forever."""
+    """Answer the device's witness requests over serial, forever.
+
+    Heartbeats while it waits. Three reasons, in order of what each cost to
+    learn:
+
+    * The device cannot otherwise tell "no daemon" from "a slow daemon", so
+      without this every signature pays the full timeout before giving up --
+      and a daemon started after the app is never found at all.
+    * The traffic keeps the pipe busy, and the USB service hands a parked
+      listener what has queued only when the NEXT interrupt arrives.
+    * It makes a dead channel visible. The first time this was tried nothing
+      happened and there was no way to tell which half was silent. Now each
+      side says so, unprompted, before any transaction is involved.
+    """
     paths = [path] if path else serial_candidates()
     if not paths:
         print("[witnessd] no CDC serial port found; is the device plugged in?")
@@ -391,8 +411,19 @@ def listen(producer, sender, path=None):
     log("waiting for the device to ask. The browser can hold the HID interface;")
     log("this side never touches it.")
     accs = {pth: bytearray() for pth, _ in fds}
+    hello = MAGIC_HELLO + (0).to_bytes(4, "big")
+    last_hello = 0.0
+    seen_device = set()
     try:
         while True:
+            now = time.time()
+            if now - last_hello >= HELLO_EVERY_S:
+                last_hello = now
+                for _, fd in fds:
+                    try:
+                        os.write(fd, hello)
+                    except (BlockingIOError, OSError):
+                        pass
             quiet = True
             for pth, fd in fds:
                 try:
@@ -403,6 +434,9 @@ def listen(producer, sender, path=None):
                     continue
                 quiet = False
                 accs[pth].extend(data)
+                if pth not in seen_device and MAGIC_HERE in accs[pth]:
+                    seen_device.add(pth)
+                    log("%s: the device says it is listening" % pth)
                 while True:
                     tx = take_request(accs[pth])
                     if tx is None:

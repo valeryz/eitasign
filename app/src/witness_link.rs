@@ -21,6 +21,16 @@
 //!
 //!   device -> host   "EWQ1"  tx_len   the exact transaction bytes to be signed
 //!   host -> device   "EWR1"  len      the witness bundle
+//!   host -> device   "EWH1"  0        a daemon is listening (twice a second)
+//!   device -> host   "EWD1"  0        the device is listening (once, at startup)
+//!
+//! The two heartbeats are not decoration. Without them a device cannot tell
+//! "no daemon" from "a daemon that is slow", so every signature would pay the
+//! full timeout before giving up -- and a daemon started after the app would
+//! never be found. With them the device waits only when it has just heard
+//! one, and the cost when nobody is listening is nothing at all.
+//!
+//! They also keep the pipe busy, which matters for a reason given below.
 //!
 //! Big-endian because every other length on this wire is, and a reader that
 //! has to remember which way round each field goes gets one wrong eventually.
@@ -29,7 +39,7 @@
 //! terminal that was connected earlier, the daemon's own trailing padding --
 //! cost a few discarded bytes and nothing else.
 //!
-//! ## Why the daemon pads
+//! ## Why the daemon pads, and why it heartbeats
 //!
 //! The USB service hands a parked listener whatever has queued, but only when
 //! the NEXT serial interrupt arrives: data that lands with nothing behind it
@@ -37,10 +47,18 @@
 //! cannot be used -- its handler in xous-core copies into a zero-length Vec
 //! with `copy_from_slice`, which panics the USB service rather than flushing
 //! (the interrupt path next to it uses `extend_from_slice` and is correct).
+//!
 //! So the daemon writes a block of zeroes after each frame, which pushes the
-//! real tail through and is itself discarded by the resynchroniser.
+//! real tail through and is itself discarded by the resynchroniser -- and the
+//! heartbeat means there is almost always something behind anything anyway.
 
+// AtomicU32, not U64: rv32 has no 64-bit atomics. Milliseconds in 32 bits
+// wrap after 49 days, and `daemon_seen` compares a two-second window, so a
+// wrap costs at worst one missed probe.
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Instant;
 
 /// A witness bigger than this is refused rather than accumulated: a length
 /// field is the one part of a frame an attacker controls for free, and the
@@ -50,12 +68,24 @@ const MAX_BUNDLE: usize = 192 * 1024;
 
 const MAGIC_REQ: &[u8; 4] = b"EWQ1";
 const MAGIC_RSP: &[u8; 4] = b"EWR1";
+const MAGIC_HELLO: &[u8; 4] = b"EWH1";
+const MAGIC_HERE: &[u8; 4] = b"EWD1";
+
+/// A heartbeat older than this does not count as a daemon. The daemon sends
+/// one twice a second, so this tolerates three missed beats -- enough for a
+/// daemon busy building a bundle, short enough that a daemon somebody killed
+/// does not keep the device waiting for it.
+const HELLO_FRESH_MS: u32 = 2000;
 
 /// The receiving half. Requests go out through `UsbHid::serial_send` directly,
 /// which does not block; only the reply needs a thread, because the service's
 /// serial read parks until data arrives.
 pub struct WitnessLink {
     rx: Receiver<Vec<u8>>,
+    /// Milliseconds since this link was made, at the last heartbeat. Zero
+    /// means never. Shared with the reader thread.
+    last_hello: Arc<AtomicU32>,
+    born: Instant,
 }
 
 impl WitnessLink {
@@ -63,8 +93,21 @@ impl WitnessLink {
     /// bundles.
     pub fn spawn() -> Self {
         let (tx, rx) = channel::<Vec<u8>>();
+        let last_hello = Arc::new(AtomicU32::new(0));
+        let born = Instant::now();
+        let hb = last_hello.clone();
         std::thread::spawn(move || {
             let usb = usb_bao1x::UsbHid::new();
+            // Say so, once. A daemon that logs this has proved the
+            // device-to-host direction before any transaction is involved,
+            // which is worth more than it costs: the first time this channel
+            // was tried it was silent, and there was no way to tell which
+            // half was silent.
+            let mut hello = Vec::new();
+            hello.extend_from_slice(MAGIC_HERE);
+            hello.extend_from_slice(&0u32.to_be_bytes());
+            usb.serial_send(&hello).ok();
+
             let mut acc: Vec<u8> = Vec::new();
             loop {
                 let chunk = usb.serial_wait_binary();
@@ -74,8 +117,16 @@ impl WitnessLink {
                 acc.extend_from_slice(&chunk);
                 // Keep what cannot yet be a frame, emit what can.
                 while let Some(frame) = take_frame(&mut acc) {
-                    if tx.send(frame).is_err() {
-                        return; // the ledger thread is gone
+                    match frame {
+                        Frame::Hello => {
+                            hb.store(born.elapsed().as_millis() as u32 + 1,
+                                     Ordering::Relaxed);
+                        }
+                        Frame::Bundle(b) => {
+                            if tx.send(b).is_err() {
+                                return; // the ledger thread is gone
+                            }
+                        }
                     }
                 }
                 // A stream that never produces a frame must not grow without
@@ -89,7 +140,22 @@ impl WitnessLink {
                 }
             }
         });
-        WitnessLink { rx }
+        WitnessLink { rx, last_hello, born }
+    }
+
+    /// Has a daemon said it is listening, recently enough to be worth waiting
+    /// for?
+    ///
+    /// This is the whole reason the heartbeat exists. Without it the device
+    /// cannot tell an absent daemon from a slow one, so every signature pays
+    /// the full timeout -- and a daemon started after the app is never found.
+    pub fn daemon_seen(&self) -> bool {
+        let at = self.last_hello.load(Ordering::Relaxed);
+        if at == 0 {
+            return false;
+        }
+        let now = self.born.elapsed().as_millis() as u32 + 1;
+        now.saturating_sub(at) <= HELLO_FRESH_MS
     }
 
     /// Throw away anything that arrived before now.
@@ -128,22 +194,36 @@ impl WitnessLink {
     }
 }
 
-/// Pull one complete response frame off the front of `acc`, discarding
-/// anything before its magic. Returns None when the front does not yet hold a
-/// whole frame.
-fn take_frame(acc: &mut Vec<u8>) -> Option<Vec<u8>> {
+/// What came off the wire.
+#[derive(Debug, PartialEq)]
+enum Frame {
+    /// A daemon is listening.
+    Hello,
+    /// A witness bundle.
+    Bundle(Vec<u8>),
+}
+
+/// Is this a magic the device accepts from the host?
+fn inbound_magic(w: &[u8]) -> bool {
+    w == MAGIC_RSP || w == MAGIC_HELLO
+}
+
+/// Pull one complete inbound frame off the front of `acc`, discarding anything
+/// before its magic. Returns None when the front does not yet hold a whole
+/// frame.
+fn take_frame(acc: &mut Vec<u8>) -> Option<Frame> {
     loop {
         if acc.len() < 8 {
             return None;
         }
-        if &acc[..4] != MAGIC_RSP {
+        if !inbound_magic(&acc[..4]) {
             // Resynchronise: drop up to the next plausible magic, or to the
             // last three bytes if none is in sight (a magic can straddle two
             // reads).
             let next = acc
                 .windows(4)
                 .skip(1)
-                .position(|w| w == MAGIC_RSP)
+                .position(inbound_magic)
                 .map(|p| p + 1);
             match next {
                 Some(p) => {
@@ -157,6 +237,7 @@ fn take_frame(acc: &mut Vec<u8>) -> Option<Vec<u8>> {
             }
             continue;
         }
+        let is_hello = &acc[..4] == MAGIC_HELLO;
         let len = u32::from_be_bytes([acc[4], acc[5], acc[6], acc[7]]) as usize;
         if len > MAX_BUNDLE {
             log::warn!("witness: a frame claims {len} bytes; refusing it");
@@ -168,7 +249,13 @@ fn take_frame(acc: &mut Vec<u8>) -> Option<Vec<u8>> {
         }
         let body = acc[8..8 + len].to_vec();
         acc.drain(..8 + len);
-        return Some(body);
+        // A heartbeat carries nothing; anything that claims to be one and is
+        // not empty is some other traffic that happens to start with those
+        // four bytes, and is dropped rather than guessed at.
+        if is_hello {
+            return Some(Frame::Hello);
+        }
+        return Some(Frame::Bundle(body));
     }
 }
 
@@ -184,10 +271,19 @@ mod tests {
         v
     }
 
+    fn bundle(b: &[u8]) -> Option<Frame> { Some(Frame::Bundle(b.to_vec())) }
+
+    fn hello() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(MAGIC_HELLO);
+        v.extend_from_slice(&0u32.to_be_bytes());
+        v
+    }
+
     #[test]
     fn whole_frame() {
         let mut acc = framed(b"hello");
-        assert_eq!(take_frame(&mut acc).as_deref(), Some(&b"hello"[..]));
+        assert_eq!(take_frame(&mut acc), bundle(b"hello"));
         assert!(acc.is_empty());
     }
 
@@ -195,7 +291,7 @@ mod tests {
     fn leading_rubbish_is_skipped() {
         let mut acc = b"\x00\x00noise".to_vec();
         acc.extend_from_slice(&framed(b"abc"));
-        assert_eq!(take_frame(&mut acc).as_deref(), Some(&b"abc"[..]));
+        assert_eq!(take_frame(&mut acc), bundle(b"abc"));
     }
 
     #[test]
@@ -210,17 +306,25 @@ mod tests {
     fn trailing_padding_does_not_produce_a_frame() {
         let mut acc = framed(b"xy");
         acc.extend_from_slice(&[0u8; 64]);
-        assert_eq!(take_frame(&mut acc).as_deref(), Some(&b"xy"[..]));
+        assert_eq!(take_frame(&mut acc), bundle(b"xy"));
         assert!(take_frame(&mut acc).is_none());
         assert!(acc.len() <= 3, "padding collapses to at most a straddling magic");
+    }
+
+    #[test]
+    fn a_heartbeat_between_two_bundles() {
+        let mut acc = hello();
+        acc.extend_from_slice(&framed(b"after"));
+        assert_eq!(take_frame(&mut acc), Some(Frame::Hello));
+        assert_eq!(take_frame(&mut acc), bundle(b"after"));
     }
 
     #[test]
     fn two_frames_in_one_read() {
         let mut acc = framed(b"one");
         acc.extend_from_slice(&framed(b"two"));
-        assert_eq!(take_frame(&mut acc).as_deref(), Some(&b"one"[..]));
-        assert_eq!(take_frame(&mut acc).as_deref(), Some(&b"two"[..]));
+        assert_eq!(take_frame(&mut acc), bundle(b"one"));
+        assert_eq!(take_frame(&mut acc), bundle(b"two"));
     }
 
     #[test]
@@ -229,6 +333,6 @@ mod tests {
         acc.extend_from_slice(MAGIC_RSP);
         acc.extend_from_slice(&u32::MAX.to_be_bytes());
         acc.extend_from_slice(&framed(b"real"));
-        assert_eq!(take_frame(&mut acc).as_deref(), Some(&b"real"[..]));
+        assert_eq!(take_frame(&mut acc), bundle(b"real"));
     }
 }

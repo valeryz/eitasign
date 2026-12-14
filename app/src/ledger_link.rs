@@ -783,6 +783,14 @@ fn fetch_witness_over_serial(c: &mut Ctx, tx: &[u8]) -> bool {
         Some(l) => l,
         None => return false,
     };
+    // Costs nothing when nobody is listening, which is the common case. The
+    // daemon heartbeats twice a second, so this is the difference between a
+    // device that is unchanged without one and a device that pauses before
+    // every signature on the chance that one appears.
+    if !link.daemon_seen() {
+        c.wit_serial = Some(link);
+        return false;
+    }
     // Anything already queued answers an older question. Mistaking a stale
     // reply for this one is how the device came to hold a confirmation for a
     // transaction nobody had asked about.
@@ -811,13 +819,12 @@ fn fetch_witness_over_serial(c: &mut Ctx, tx: &[u8]) -> bool {
             true
         }
         None => {
-            // Give up on the channel for the rest of the session rather than
-            // pay this wait before every signature. A daemon started later
-            // needs the app restarted -- which is the right trade: the common
-            // case is that nobody is listening, and making every MetaMask
-            // signature four seconds slower to accommodate a daemon that
-            // might appear would be a worse device.
-            log::info!("ledger: nothing on the serial side-channel after {waited} ms;                         not asking again this session");
+            // Keep the channel. A daemon that heartbeats is there, and one
+            // slow answer is not a reason to stop believing in it -- the
+            // heartbeat is what makes that safe, because a daemon that dies
+            // stops being seen and costs nothing thereafter.
+            log::info!("ledger: a daemon is listening but sent no witness in {waited} ms");
+            c.wit_serial = Some(link);
             false
         }
     }
