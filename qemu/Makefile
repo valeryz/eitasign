@@ -26,6 +26,7 @@ QEMU  ?= qemu-system-riscv32
 CFLAGS := -march=rv32imac_zicsr -mabi=ilp32 -O2 -g -std=c11 \
           -ffreestanding -fno-builtin -Wall -Wextra -Wno-unused-function \
           -DEITA_RV32 -DEITA_NO_LEAN_WRAPPER -DEITA_SIM_TRACE \
+          $(if $(filter ../samples/safe_getthreshold.wit,$(WIT)),-DEXPECT_THRESHOLD_1,) \
           -I$(HOST) -I$(WAL) -I$(EVM) -I$(EVM)/rv32/include -I$(LEANC)
 
 LDFLAGS := -nostdlib -nostartfiles -T virt.ld -Wl,--gc-sections
@@ -43,7 +44,26 @@ ASM := start.S $(EVM)/handlers-rv32.S
 BUILD := build
 ELF   := $(BUILD)/sim_rv32.elf
 
-.PHONY: run clean size
+# The callback-marshalling differential: do the three host callbacks whose
+# arguments are not all pointers arrive intact on rv32? Built from the same
+# cbprobe.c the host builds, so the two can be compared directly.
+PROBE_SRC := cbprobe_main.c cbprobe.c runtime.c \
+       $(EVM)/eita_compute.c $(EVM)/tx_state.c $(EVM)/world_slots.c \
+       $(EVM)/storage_host.c $(EVM)/generated/storage_effect.c \
+       $(EVM)/generated/host.c $(EVM)/generated/sstore_gas.c \
+       $(LEANC)/keccak.c
+PROBE := $(BUILD)/cbprobe.elf
+
+$(PROBE): $(PROBE_SRC) start.S $(EVM)/handlers-rv32.S virt.ld | $(BUILD)
+	$(RVCC) $(CFLAGS) $(LDFLAGS) -o $@ $(PROBE_SRC) start.S $(EVM)/handlers-rv32.S -lgcc
+
+probe: $(PROBE)
+	@rm -f $(BUILD)/probe.txt
+	@-$(QEMU) -machine virt -display none -bios none -kernel $(PROBE) \
+	  -no-reboot -serial file:$(BUILD)/probe.txt < /dev/null >/dev/null 2>&1
+	@cat $(BUILD)/probe.txt
+
+.PHONY: run clean size probe
 run: $(ELF)
 	@echo "--- qemu-system-riscv32, machine virt ---"
 	@rm -f $(BUILD)/serial.txt
@@ -56,8 +76,14 @@ $(ELF): $(SRC) $(ASM) virt.ld | $(BUILD)
 	$(RVCC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC) $(ASM) -lgcc
 	@$(SIZE) $@
 
+# Which bundle gets compiled in. The default is the committed sample, whose
+# answer the harness also CHECKS; point WIT at another bundle to run that one
+# instead, and the harness reports rather than asserts, because it has no
+# expected answer for a bundle it has never seen.
+WIT ?= ../samples/safe_getthreshold.wit
+
 # The bundle is generated, so regenerate it when the sample moves.
-bundle.c: ../samples/safe_getthreshold.wit
+bundle.c: $(WIT) gen_bundle.py
 	python3 -I gen_bundle.py $< $@
 
 $(BUILD):

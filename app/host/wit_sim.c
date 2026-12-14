@@ -6,6 +6,7 @@
 #include "wit_tx.h"
 #include "txdecode.h"
 
+#include <stddef.h>
 #include <string.h>
 
 /* The engine, from handlers-rv32.S / the generated handlers. */
@@ -83,8 +84,18 @@ const char *eita_sim_status_str(SimStatus s) {
     case SIM_E_NO_ACCOUNT:  return "the recipient is not in the witness";
     case SIM_E_MEMORY:      return "no room to run this transaction";
     case SIM_E_REFUSED:     return "the engine could not evaluate this";
+    case SIM_E_BALANCE:     return "the sender cannot afford this transaction";
     default:                return "unknown";
     }
+}
+
+void eita_sim_layout(uint32_t out[6]) {
+    out[SIM_LAY_SIZE]        = (uint32_t)sizeof(SimResult);
+    out[SIM_LAY_OFF_CHANGES] = (uint32_t)offsetof(SimResult, changes);
+    out[SIM_LAY_OFF_N]       = (uint32_t)offsetof(SimResult, n_changes);
+    out[SIM_LAY_OFF_DROPPED] = (uint32_t)offsetof(SimResult, changes_dropped);
+    out[SIM_LAY_CHANGE_SIZE] = (uint32_t)sizeof(SimChange);
+    out[SIM_LAY_OFF_BEFORE]  = (uint32_t)offsetof(SimChange, before);
 }
 
 static void addr_from_bytes(u256_t *out, const uint8_t a[20]) {
@@ -96,6 +107,95 @@ static void addr_from_bytes(u256_t *out, const uint8_t a[20]) {
         const uint8_t *q = be + (3 - limb) * 8;
         for (int i = 0; i < 8; i++) v = (v << 8) | q[i];
         out->limb[limb] = v;
+    }
+}
+
+static int u256_eq(const u256_t *a, const u256_t *b) {
+    return a->limb[0] == b->limb[0] && a->limb[1] == b->limb[1]
+        && a->limb[2] == b->limb[2] && a->limb[3] == b->limb[3];
+}
+
+/* The low 20 bytes of an address-shaped u256, big-endian, as a screen wants
+ * them. */
+static void bytes_from_addr(uint8_t out[20], const u256_t *a) {
+    uint8_t be[32];
+    for (int limb = 0; limb < 4; limb++) {
+        uint64_t v = a->limb[limb];
+        uint8_t *q = be + (3 - limb) * 8;
+        for (int i = 7; i >= 0; i--) { q[i] = (uint8_t)(v & 0xff); v >>= 8; }
+    }
+    memcpy(out, be + 12, 20);
+}
+
+/* ---- what moved -------------------------------------------------------
+ *
+ * Every entry is a DIFFERENCE BETWEEN A PROOF AND AN EXECUTION. The `before`
+ * side comes from the bundle, which wit_verify has already checked against
+ * the block's state root; the `after` side comes from the engine. Neither
+ * side is anything the host said, so a host cannot place a change on the
+ * confirmation screen by asserting one — the worst it can do is withhold a
+ * proof, and a withheld proof is a refusal, not a silent omission.
+ *
+ * The walk is over the bundle's accounts rather than the engine's world
+ * because the bundle is the bounded thing: its account count is checked at
+ * open, so this cannot be made to run long by a transaction. */
+typedef struct {
+    SimRig    *R;
+    SimResult *out;
+    uint32_t   id;
+    uint8_t    addr[20];
+} SlotWalk;
+
+static void note_change(SimResult *out, uint8_t kind, const uint8_t addr[20],
+                        const u256_t *key, const u256_t *before,
+                        const u256_t *after) {
+    if (out->n_changes >= SIM_MAX_CHANGES) { out->changes_dropped++; return; }
+    SimChange *c = &out->changes[out->n_changes++];
+    c->kind = kind;
+    memcpy(c->account, addr, 20);
+    if (key) c->key = *key; else memset(&c->key, 0, sizeof c->key);
+    c->before = *before;
+    c->after = *after;
+}
+
+static void slot_visit(const uint64_t *key, const uint64_t *val, void *ctx) {
+    SlotWalk *w = ctx;
+    u256_t k, after, before;
+    for (int i = 0; i < 4; i++) { k.limb[i] = key[i]; after.limb[i] = val[i]; }
+
+    /* The proved value. A key the engine holds but the bundle does not prove
+     * cannot be diffed -- but it also cannot have been READ, because a read
+     * of an unproved key latches WIT_E_NO_ACCOUNT and the run is already a
+     * refusal by the time we get here. So in a successful run this lookup
+     * failing means the engine WROTE a slot nobody proved, which is a change
+     * whose starting point is unknown; it is reported against a zero before
+     * rather than silently dropped. */
+    const u256_t *proved = NULL;
+    memset(&before, 0, sizeof before);
+    if (wit_find_slot(&w->R->b, w->id, &k, &proved) == WIT_OK && proved)
+        before = *proved;
+    if (u256_eq(&before, &after))
+        return;                       /* read, not written */
+    note_change(w->out, SIM_CH_STORAGE, w->addr, &k, &before, &after);
+}
+
+static void collect_changes(SimRig *R, SimResult *out) {
+    uint32_t n = R->b.h->n_accounts;
+    for (uint32_t i = 0; i < n; i++) {
+        const WitAccount *a = &R->b.accounts[i];
+        uint8_t addr[20];
+        bytes_from_addr(addr, &a->address);
+
+        /* The native balance, from the mutable overlay wit_host keeps. Only
+         * accounts the overlay actually covers: it is sized at MAX_ACCTS and
+         * a bundle may name more. */
+        if (i < R->H.n_balances && !u256_eq(&a->balance, &R->H.balances[i]))
+            note_change(out, SIM_CH_BALANCE, addr, NULL,
+                        &a->balance, &R->H.balances[i]);
+
+        SlotWalk w = { R, out, i, { 0 } };
+        memcpy(w.addr, addr, 20);
+        eita_ws_map(R->ws, i, slot_visit, &w);
     }
 }
 
@@ -195,6 +295,14 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     s->chainid.limb[0] = tx.chain_id;
     s->gasprice = tx.max_fee;
 
+    /* The transaction's value moves BEFORE the code runs -- that is what the
+     * chain does, and a contract that reads its own balance must see the
+     * credited one. Doing this after the run would also make the diff in
+     * step 7 describe a transfer that never happened at the right moment. */
+    st = wit_host_transfer(&R->H, &from, &tx.to, &tx.value);
+    if (st == WIT_E_BALANCE) { out->wit_status = st; return SIM_E_BALANCE; }
+    if (st != WIT_OK) { out->wit_status = st; return SIM_E_REFUSED; }
+
     wit_host_bind_frame(&R->H, s);
     SIM_TRACE("[sim] 5b eita_run, code %u bytes, gas %u\n",
               (unsigned)s->code_size, (unsigned)tx.gas_limit);
@@ -219,6 +327,9 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     } else if (outcome != WIT_OK) {
         return SIM_E_REFUSED;
     }
+
+    SIM_TRACE("[sim] 7 diff the world against the proofs\n");
+    collect_changes(R, out);
 
     out->ret_len = (uint32_t)s->returndata_size;
     if (s->returndata && s->returndata_size) {

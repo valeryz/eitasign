@@ -148,6 +148,16 @@ fn main() {
         log::error!("eita: SELFTEST FAIL mask=0x{:02x} (gas_used = {})", mask, gas);
     }
 
+    // The simulation result crosses an FFI boundary by layout alone, and the
+    // two width bugs this tree has paid for were both of exactly that shape:
+    // right at 64 bits, wrong at 32, invisible to every host test. Checked
+    // against the C's own view of its struct, here, at the width that ships.
+    match sim::check_layout() {
+        Ok(()) => log::info!("eita: SimResult layout agrees with the C"),
+        Err((what, in_c, in_rust)) => log::error!(
+            "eita: SIMRESULT LAYOUT MISMATCH -- {what} is {in_c} in C and {in_rust} in Rust;              simulation is disabled"),
+    }
+
     run_wallet_selftest();
     report_account();
     serve_host();

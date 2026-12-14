@@ -14,6 +14,13 @@
 //! for want of an allocation at the moment the user is looking at it.
 
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+/// Set only by a successful `check_layout`. `run` refuses until it is, so the
+/// default -- a layout never checked -- is "do not simulate" rather than
+/// "simulate and hope". A screen drawn out of misread bytes is worse than no
+/// screen, which is the whole reason this flag exists.
+static LAYOUT_OK: AtomicBool = AtomicBool::new(false);
 
 /// Mirrors `SimStatus` in app/host/wit_sim.h.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +34,12 @@ pub enum SimStatus {
     NoAccount = 5,
     Memory = 6,
     Refused = 7,
+    Balance = 8,
+    /// The device's own mirror of the C result does not match the C. Its own
+    /// fault, not the host's and not the transaction's -- reporting it as
+    /// "needs more room" or "malformed bundle" would point the finger at the
+    /// wrong party, which is the one thing these statuses exist to avoid.
+    Internal = 9,
 }
 
 impl SimStatus {
@@ -39,6 +52,8 @@ impl SimStatus {
             4 => Self::TxUnreadable,
             5 => Self::NoAccount,
             6 => Self::Memory,
+            8 => Self::Balance,
+            9 => Self::Internal,
             _ => Self::Refused,
         }
     }
@@ -59,15 +74,84 @@ impl SimStatus {
             Self::NoAccount => "the witness does not cover the recipient",
             Self::Memory => "this transaction needs more room than the device has",
             Self::Refused => "the engine stopped on something it cannot model",
+            Self::Balance => "this account cannot afford what it is sending",
+            Self::Internal => "the device's own result layout did not check out",
         }
     }
 }
+
+/// A 256-bit word, limbs least-significant first, as the engine holds it.
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct U256 {
+    pub limb: [u64; 4],
+}
+
+impl U256 {
+    /// Big-endian bytes, which is the order every Ethereum quantity is read
+    /// and written in.
+    pub fn to_be_bytes(self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for i in 0..4 {
+            out[(3 - i) * 8..(4 - i) * 8].copy_from_slice(&self.limb[i].to_be_bytes());
+        }
+        out
+    }
+
+    pub fn is_zero(self) -> bool {
+        self.limb == [0; 4]
+    }
+
+    /// `self - other`, and whether it underflowed. Used only to turn two
+    /// proved-and-executed values into a delta for the screen.
+    pub fn wrapping_sub(self, other: U256) -> (U256, bool) {
+        let mut out = [0u64; 4];
+        let mut borrow = 0u64;
+        for i in 0..4 {
+            let (a, b1) = self.limb[i].overflowing_sub(other.limb[i]);
+            let (c, b2) = a.overflowing_sub(borrow);
+            out[i] = c;
+            borrow = (b1 as u64) | (b2 as u64);
+        }
+        (U256 { limb: out }, borrow != 0)
+    }
+
+    pub fn lt(self, other: U256) -> bool {
+        for i in (0..4).rev() {
+            if self.limb[i] != other.limb[i] {
+                return self.limb[i] < other.limb[i];
+            }
+        }
+        false
+    }
+}
+
+/// What the device will say moved. Mirrors `SimChange` in wit_sim.h.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SimChange {
+    pub kind: u8,
+    pub account: [u8; 20],
+    pub key: U256,
+    pub before: U256,
+    pub after: U256,
+}
+
+impl Default for SimChange {
+    fn default() -> Self {
+        Self { kind: 0, account: [0; 20], key: U256::default(),
+               before: U256::default(), after: U256::default() }
+    }
+}
+
+pub const CH_BALANCE: u8 = 0;
+pub const CH_STORAGE: u8 = 1;
+pub const MAX_CHANGES: usize = 8;
 
 /// Mirrors `SimResult` in app/host/wit_sim.h. Field order and types must
 /// match exactly; a mismatch here is silent on a 64-bit host and wrong on the
 /// device, which is a mistake this tree has already made once.
 #[repr(C)]
-#[derive(Default)]
 pub struct SimResult {
     pub reverted: u32,
     pub gas_used: u64,
@@ -80,9 +164,33 @@ pub struct SimResult {
     pub ret_len: u32,
     pub wit_status: i32,
     pub tx_status: i32,
+    pub changes: [SimChange; MAX_CHANGES],
+    pub n_changes: u32,
+    pub changes_dropped: u32,
+}
+
+impl Default for SimResult {
+    fn default() -> Self {
+        Self {
+            reverted: 0, gas_used: 0, n_sload: 0, n_sstore: 0, n_logs: 0,
+            n_calls: 0, max_depth: 0, ret: [0; 32], ret_len: 0,
+            wit_status: 0, tx_status: 0,
+            changes: [SimChange::default(); MAX_CHANGES],
+            n_changes: 0, changes_dropped: 0,
+        }
+    }
+}
+
+/// Everything the device decided moved, as a slice. Bounded by the C's own
+/// cap, not by the count it reports, so a wild count cannot walk off the end.
+impl SimResult {
+    pub fn changes(&self) -> &[SimChange] {
+        &self.changes[..(self.n_changes as usize).min(MAX_CHANGES)]
+    }
 }
 
 unsafe extern "C" {
+    fn eita_sim_layout(out: *mut u32);
     fn eita_sim_run(bundle: *const u8, bundle_len: u32,
                     host_tx: *const u8, host_tx_len: u32,
                     sender: *const u8, out: *mut SimResult) -> i32;
@@ -94,6 +202,37 @@ unsafe extern "C" {
 /// returned status is the only thing that licenses showing the result: on
 /// anything but `Ok`, the `SimResult` is not an effect and must not be
 /// rendered as one.
+/// Check this module's mirror of `SimResult` against the C that defines it,
+/// at the width the code is running at.
+///
+/// Called once at startup rather than asserted at compile time because the
+/// authority is the C compiler's view of its own struct, which Rust cannot
+/// see. Returns the disagreement, if any, so the caller can refuse to
+/// simulate rather than render a screen read out of the wrong bytes -- the
+/// two width bugs this tree has already paid for were both invisible to every
+/// host test and would both have been caught here.
+pub fn check_layout() -> Result<(), (&'static str, u32, u32)> {
+    let mut c = [0u32; 6];
+    unsafe { eita_sim_layout(c.as_mut_ptr()) };
+    let want: [(&'static str, u32, u32); 6] = [
+        ("sizeof(SimResult)", c[0], core::mem::size_of::<SimResult>() as u32),
+        ("offsetof(changes)", c[1], core::mem::offset_of!(SimResult, changes) as u32),
+        ("offsetof(n_changes)", c[2], core::mem::offset_of!(SimResult, n_changes) as u32),
+        ("offsetof(changes_dropped)", c[3],
+         core::mem::offset_of!(SimResult, changes_dropped) as u32),
+        ("sizeof(SimChange)", c[4], core::mem::size_of::<SimChange>() as u32),
+        ("offsetof(SimChange.before)", c[5],
+         core::mem::offset_of!(SimChange, before) as u32),
+    ];
+    for (what, in_c, in_rust) in want {
+        if in_c != in_rust {
+            return Err((what, in_c, in_rust));
+        }
+    }
+    LAYOUT_OK.store(true, Ordering::Release);
+    Ok(())
+}
+
 pub fn run(bundle: &[u8], tx: &[u8], sender: &[u8; 20]) -> (SimStatus, SimResult) {
     let mut out = SimResult::default();
     // An empty bundle is the ordinary case — most hosts never send one — so
@@ -101,6 +240,9 @@ pub fn run(bundle: &[u8], tx: &[u8], sender: &[u8; 20]) -> (SimStatus, SimResult
     // off a dangling pointer.
     if bundle.is_empty() {
         return (SimStatus::Bundle, out);
+    }
+    if !LAYOUT_OK.load(Ordering::Acquire) {
+        return (SimStatus::Internal, out);
     }
     let rc = unsafe {
         eita_sim_run(bundle.as_ptr(), bundle.len() as u32,
@@ -127,7 +269,16 @@ pub fn run(bundle: &[u8], tx: &[u8], sender: &[u8; 20]) -> (SimStatus, SimResult
 /// byte 42      deepest call frame
 /// byte 43      length of the returned data
 /// 44..76       the returned data, zero-padded
-pub const VERDICT_LEN: usize = 76;
+/// byte 76      how many changes follow
+/// byte 77      how many MORE the device found and did not keep
+/// 78..         each change: kind(1) account(20) key(32) before(32) after(32)
+pub const CHANGE_WIRE: usize = 1 + 20 + 32 + 32 + 32;
+pub const VERDICT_LEN: usize = 78 + MAX_CHANGES * CHANGE_WIRE;
+
+/// The response buffer the serving loop hands to `ethapp_handle`, which must
+/// hold the body and the two status bytes. Checked here rather than
+/// discovered as "no room for the response" at the moment a host asks.
+const _: () = assert!(VERDICT_LEN + 2 <= 1024);
 
 pub fn encode_verdict(status: SimStatus, r: &SimResult) -> [u8; VERDICT_LEN] {
     let mut v = [0u8; VERDICT_LEN];
@@ -143,6 +294,18 @@ pub fn encode_verdict(status: SimStatus, r: &SimResult) -> [u8; VERDICT_LEN] {
     let n = (r.ret_len as usize).min(32);
     v[43] = n as u8;
     v[44..44 + n].copy_from_slice(&r.ret[..n]);
+
+    let changes = r.changes();
+    v[76] = changes.len() as u8;
+    v[77] = r.changes_dropped.min(255) as u8;
+    for (i, c) in changes.iter().enumerate() {
+        let at = 78 + i * CHANGE_WIRE;
+        v[at] = c.kind;
+        v[at + 1..at + 21].copy_from_slice(&c.account);
+        v[at + 21..at + 53].copy_from_slice(&c.key.to_be_bytes());
+        v[at + 53..at + 85].copy_from_slice(&c.before.to_be_bytes());
+        v[at + 85..at + 117].copy_from_slice(&c.after.to_be_bytes());
+    }
     v
 }
 

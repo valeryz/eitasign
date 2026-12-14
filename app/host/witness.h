@@ -172,6 +172,9 @@ typedef enum {
     WIT_E_NO_CREATE,        /* CREATE / CREATE2 — see wit_host.c's cb_create */
     WIT_E_NO_SELFDESTRUCT,  /* SELFDESTRUCT — see wit_host.c's cb_selfdestruct */
     WIT_E_REVERT,           /* a reverting frame's state could not be fully restored */
+    WIT_E_BALANCE,          /* the sender cannot afford the transaction's own value —
+                               a transaction the chain REJECTS, not an execution that
+                               reverts, and a screen must not show them alike */
 } WitStatus;
 
 /* A human-readable reason, for the confirmation screen. Never NULL. */

@@ -239,6 +239,23 @@ WitStatus wit_host_frames(WitHost *H, WitFrame *frames, uint32_t n_frames,
  * gas_left it is about to exhaust. */
 void wit_host_bind_frame(WitHost *H, EvmState *state);
 
+/* Move `value` from `from` to `to` in the mutable balance overlay, journaled
+ * the same way a sub-call's transfer is.
+ *
+ * This is the TRANSACTION's own value transfer, which no frame performs: the
+ * chain credits the recipient before the top-level code runs, so without this
+ * a contract's own SELFBALANCE reports a balance it does not yet have, and a
+ * confirmation screen diffed from the overlay shows no movement at all for a
+ * transfer that plainly moves money.
+ *
+ * Returns WIT_E_NO_ACCOUNT when either party is outside the overlay (the
+ * bundle does not cover them, so the move cannot be stated), and
+ * WIT_E_BALANCE when `from` cannot afford it — which is a transaction the
+ * chain would reject outright rather than an execution that reverts, and the
+ * two must not be shown as the same thing. */
+WitStatus wit_host_transfer(WitHost *H, const u256_t *from, const u256_t *to,
+                            const u256_t *value);
+
 /* Install the account's code and address into a frame, with code pointing
  * straight into the bundle (already padded — see witness.h), and build the
  * frame's valid-JUMPDEST map.

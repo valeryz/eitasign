@@ -93,8 +93,29 @@ int main(void)
     printf("  returned    %u bytes: 0x", (unsigned)r.ret_len);
     for (unsigned i = 0; i < (r.ret_len > 32 ? 32 : r.ret_len); i++)
         printf("%02x", r.ret[i]);
-    printf("\n  malloc calls %lu\n", eita_qemu_malloc_calls());
+    printf("\n  changes     %u", (unsigned)r.n_changes);
+    if (r.changes_dropped)
+        printf(" (+%u dropped)", (unsigned)r.changes_dropped);
+    printf("\n");
+    for (unsigned i = 0; i < r.n_changes; i++) {
+        const SimChange *c = &r.changes[i];
+        printf("    %s 0x", c->kind == SIM_CH_BALANCE ? "balance" : "storage");
+        for (int j = 0; j < 20; j++) printf("%02x", c->account[j]);
+        if (c->kind == SIM_CH_STORAGE) {
+            printf(" slot %016llx%016llx%016llx%016llx",
+                   (unsigned long long)c->key.limb[3], (unsigned long long)c->key.limb[2],
+                   (unsigned long long)c->key.limb[1], (unsigned long long)c->key.limb[0]);
+        }
+        printf("\n      %016llx%016llx%016llx%016llx ->",
+               (unsigned long long)c->before.limb[3], (unsigned long long)c->before.limb[2],
+               (unsigned long long)c->before.limb[1], (unsigned long long)c->before.limb[0]);
+        printf(" %016llx%016llx%016llx%016llx\n",
+               (unsigned long long)c->after.limb[3], (unsigned long long)c->after.limb[2],
+               (unsigned long long)c->after.limb[1], (unsigned long long)c->after.limb[0]);
+    }
+    printf("  malloc calls %lu\n", eita_qemu_malloc_calls());
 
+#ifdef EXPECT_THRESHOLD_1
     /* The answer this bundle must give: the Safe's threshold is 1. A harness
      * that printed a result without checking it would pass on a wrong one. */
     if (r.reverted || r.ret_len != 32 || r.ret[31] != 1) {
@@ -105,5 +126,12 @@ int main(void)
         if (r.ret[i] != 0) { printf("\nFAIL: returned value is not 1\n"); return 3; }
     }
     printf("\nPASS: rv32 agrees with the host and with eth_call\n");
+#else
+    /* A bundle this harness has no expected answer for. Printing PASS on an
+     * unexamined result is the failure mode this branch exists to prevent, so
+     * it reports instead -- and `make run` greps for PASS, so a bundle with
+     * no expectation cannot be mistaken for a passing one. */
+    printf("\nREPORTED (no expected answer compiled in for this bundle)\n");
+#endif
     return 0;
 }

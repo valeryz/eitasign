@@ -393,8 +393,53 @@ SIM_STATUS = {
     5: "the witness does not cover the recipient",
     6: "this transaction needs more room than the device has",
     7: "the engine stopped on something it cannot model",
+    8: "the sender cannot afford this transaction",
+    9: "the device's own result layout did not check out",
     0xff: "nothing has been simulated",
 }
+
+CHANGE_WIRE = 1 + 20 + 32 + 32 + 32
+
+
+def _dec18(n, dp=18):
+    """An integer number of wei as a decimal string. Plain Python integers, so
+    this shares no arithmetic with the device."""
+    whole, frac = divmod(n, 10 ** dp)
+    f = ("%0*d" % (dp, frac)).rstrip("0")
+    return "%d.%s" % (whole, f) if f else str(whole)
+
+
+def show_changes(data):
+    """Print what the device said moved.
+
+    Each entry is a difference between a PROOF and an EXECUTION: `before` is
+    the value the witness proved against the block's state root, `after` is
+    what the engine left. Printing them side by side is what makes the claim
+    checkable against the chain -- `before` must equal what eth_getStorageAt
+    or eth_getBalance says at that block.
+    """
+    if len(data) < 78:
+        print("  (no change section in this verdict)")
+        return
+    n, dropped = data[76], data[77]
+    print("  changes   %d%s" % (n, " (+%d not kept)" % dropped if dropped else ""))
+    for i in range(n):
+        at = 78 + i * CHANGE_WIRE
+        if at + CHANGE_WIRE > len(data):
+            print("    (truncated after %d)" % i)
+            return
+        kind = data[at]
+        acct = data[at + 1:at + 21].hex()
+        key = int.from_bytes(data[at + 21:at + 53], "big")
+        before = int.from_bytes(data[at + 53:at + 85], "big")
+        after = int.from_bytes(data[at + 85:at + 117], "big")
+        d = after - before
+        if kind == 0:
+            print("    0x%s  ETH %s%s" % (acct, "+" if d >= 0 else "-", _dec18(abs(d))))
+            print("        %s -> %s wei" % (before, after))
+        else:
+            print("    0x%s  slot 0x%064x" % (acct, key))
+            print("        0x%064x -> 0x%064x" % (before, after))
 
 
 def cmd_verdict(dev):
@@ -425,6 +470,7 @@ def cmd_verdict(dev):
           % (be(10), be(18), be(26), be(34), data[42]))
     n = data[43]
     print("  returned  0x%s" % data[44:44 + n].hex() if n else "  returned nothing")
+    show_changes(data)
     return 0
 
 

@@ -33,7 +33,40 @@ typedef enum {
     SIM_E_NO_ACCOUNT,    /* the recipient is not in the bundle */
     SIM_E_MEMORY,        /* no room to run */
     SIM_E_REFUSED,       /* the engine stopped on something we cannot model */
+    /* Appended, never reordered: these values go over the wire to a host and
+     * into a screen, and renumbering them would silently relabel both. */
+    SIM_E_BALANCE,       /* the sender cannot afford the value being sent */
 } SimStatus;
+
+/* The most changes a screen will carry.
+ *
+ * A refusal boundary like the others: a transaction that touches more state
+ * than this gets its count reported and the rest dropped, because a screen
+ * that scrolls past what a person will read is not consent. */
+#define SIM_MAX_CHANGES 8u
+
+typedef enum {
+    SIM_CH_BALANCE = 0,   /* the native balance of an account */
+    SIM_CH_STORAGE = 1,   /* one storage slot of one account */
+} SimChangeKind;
+
+/* One thing the transaction changes.
+ *
+ * `before` is the value the WITNESS PROVED, not a value the engine was told:
+ * every entry here is the difference between a proof and an execution, so a
+ * host cannot put a change on this screen by asserting one. `after` is what
+ * the engine left in the world.
+ *
+ * Addresses are kept as 20 bytes rather than u256 because that is what a
+ * screen shows and what a comparison against the transaction's own fields
+ * needs; the engine's own form is recovered where it is needed. */
+typedef struct {
+    uint8_t  kind;             /* SimChangeKind */
+    uint8_t  account[20];      /* whose state moved */
+    u256_t   key;              /* the slot, for STORAGE; zero for BALANCE */
+    u256_t   before;
+    u256_t   after;
+} SimChange;
 
 /* What a confirmation screen is allowed to say about the run.
  *
@@ -50,6 +83,11 @@ typedef struct {
     uint32_t ret_len;        /* bytes actually returned, before truncation */
     int32_t  wit_status;     /* the WitStatus behind a refusal, for the log */
     int32_t  tx_status;      /* the TxDecStatus, when the transaction is at fault */
+    /* What moved. Found by DIFFING the engine's final world against the
+     * proved one, not by trusting anything the host said about it. */
+    SimChange changes[SIM_MAX_CHANGES];
+    uint32_t  n_changes;
+    uint32_t  changes_dropped;   /* more than the screen will carry */
 } SimResult;
 
 /* Run `host_tx` (the exact bytes the host asked to sign) against `bundle`.
@@ -62,5 +100,23 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
                        const uint8_t sender[20], SimResult *out);
 
 const char *eita_sim_status_str(SimStatus s);
+
+/* The layout of SimResult, as the compiler that built THIS file sees it.
+ *
+ * Exists so the Rust mirror can be checked against the C at the width it
+ * actually runs at. A field-order or padding disagreement between the two is
+ * silent on a 64-bit host and wrong on the device -- this tree has already
+ * paid for that lesson twice (a size_t shifted by 56, and an EvmState pointer
+ * field that is 8 bytes wide and 4 bytes used), so the mirror is no longer
+ * trusted to be right by inspection. */
+void eita_sim_layout(uint32_t out[6]);
+enum {
+    SIM_LAY_SIZE = 0,        /* sizeof(SimResult) */
+    SIM_LAY_OFF_CHANGES,     /* offsetof(SimResult, changes) */
+    SIM_LAY_OFF_N,           /* offsetof(SimResult, n_changes) */
+    SIM_LAY_OFF_DROPPED,     /* offsetof(SimResult, changes_dropped) */
+    SIM_LAY_CHANGE_SIZE,     /* sizeof(SimChange) */
+    SIM_LAY_OFF_BEFORE,      /* offsetof(SimChange, before) */
+};
 
 #endif /* EITA_WIT_SIM_H */

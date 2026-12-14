@@ -178,6 +178,36 @@ static WitStatus journal_balance(WitHost *H, const u256_t *addr, const u256_t *o
     return WIT_OK;
 }
 
+/* The transaction's own value transfer. A frame does not perform it: the
+ * chain moves the money as part of processing the transaction, before the
+ * top-level code runs. Written here rather than in wit_sim.c because the
+ * balance overlay, the journal and the u256 arithmetic all already live here,
+ * and a second copy of any of them is exactly the surface growth this tree is
+ * not allowed. */
+WitStatus wit_host_transfer(WitHost *H, const u256_t *from, const u256_t *to,
+                            const u256_t *value) {
+    if (u256_is_zero(value)) return WIT_OK;
+    if (!H->balances) return WIT_E_NO_FRAMES;
+
+    u256_t f, t;
+    addr_norm(from, &f);
+    addr_norm(to, &t);
+    uint32_t fi = 0, ti = 0;
+    if (!account_of(H, &f, &fi) || !account_of(H, &t, &ti)) return WIT_E_NO_ACCOUNT;
+    if (fi >= H->n_balances || ti >= H->n_balances) return WIT_E_NO_ACCOUNT;
+
+    /* Affordability BEFORE anything is journaled, so a refusal leaves the
+     * overlay exactly as it was. */
+    if (u256_lt(&H->balances[fi], value)) return WIT_E_BALANCE;
+
+    WitStatus st;
+    if ((st = journal_balance(H, &f, &H->balances[fi])) != WIT_OK) return st;
+    if ((st = journal_balance(H, &t, &H->balances[ti])) != WIT_OK) return st;
+    u256_sub_into(&H->balances[fi], value);
+    if (u256_add_into(&H->balances[ti], value)) return WIT_E_TOO_BIG;
+    return WIT_OK;
+}
+
 /* ---- the storage seam: learn and fault -------------------------------- */
 
 /* The account id that keys the slot tables. The witness index is already a
@@ -339,6 +369,25 @@ static void cb_log_n(void *ctx, const u256_t *self_addr, uint8_t n_topics,
     WitHost *H = (WitHost *)ctx;
     TxArena *ar = &H->ar;
     if (ar->log_count >= ar->log_cap) { latch(H, WIT_E_TOO_BIG); return; }
+
+    /* A topic count with no topics, or a length with no data, cannot be a
+     * log -- and dereferencing either would fault inside a confirmation.
+     *
+     * This is not defensive programming for its own sake: on rv32 the emitted
+     * code hands this callback the WRONG REGISTERS, because the backend
+     * consumes the x86-64 instruction selection where every argument is one
+     * 64-bit slot, while rv32's ilp32 ABI gives a pointer one register and a
+     * uint64_t an aligned pair. log_n is one of only three callbacks that mix
+     * the two (with keccak256 and ext_code_copy); the other twelve take
+     * pointers only and so have the same layout on both. qemu/cbprobe.c
+     * demonstrates it against the host as oracle. Until the lowering is
+     * fixed, this turns a null dereference into a refusal -- which is a
+     * screen that says the device cannot evaluate the transaction, and not a
+     * device that dies while someone is looking at it. */
+    if ((n_topics && !topics) || (len && !data)) {
+        latch(H, WIT_E_UNSUPPORTED);
+        return;
+    }
 
     uint8_t *blob_base = (uint8_t *)ar->log_data + sizeof(LogEntry) * ar->log_cap;
     uint8_t *cur = ar->log_blob_ptr;

@@ -58,6 +58,7 @@ const char *wit_status_str(WitStatus s) {
     case WIT_E_NO_CREATE:      return "the transaction deploys a contract, which this device cannot evaluate yet";
     case WIT_E_NO_SELFDESTRUCT: return "the transaction self-destructs a contract, which this device cannot evaluate yet";
     case WIT_E_REVERT:         return "a reverting sub-call's state could not be restored";
+    case WIT_E_BALANCE:        return "the sender cannot afford this transaction";
     }
     return "unknown witness error";
 }

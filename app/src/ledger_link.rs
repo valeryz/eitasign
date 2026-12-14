@@ -529,6 +529,90 @@ extern "C" fn hook_confirm_typed_hashes(ctx: *mut c_void, domain: *const u8,
 /// 1219383 -> "1,219,383". Gas figures are the one number on these screens
 /// that people compare against others they have seen, and an ungrouped
 /// seven-digit number is read wrong at a glance.
+/// An address as a screen shows it: enough of both ends to recognise, never
+/// enough to confuse with another. Shortening is a RENDERING choice and the
+/// full address is always on the screen above, so this is abbreviation, not
+/// omission.
+fn short_addr(a: &[u8; 20]) -> String {
+    let h = hex20(a);
+    format!("0x{}\u{2026}{}", &h[..4], &h[36..])
+}
+
+fn hex20(a: &[u8; 20]) -> String {
+    let mut s = String::with_capacity(40);
+    for b in a {
+        s.push(char::from_digit((b >> 4) as u32, 16).unwrap());
+        s.push(char::from_digit((b & 15) as u32, 16).unwrap());
+    }
+    s
+}
+
+/// A 256-bit word for a screen: the whole thing when it is short, both ends
+/// when it is not. A storage value has no units and no interpretation here —
+/// writing one would mean guessing a contract's layout, and a guess on a
+/// confirmation screen is worse than hex.
+fn short_word(w: crate::sim::U256) -> String {
+    let be = w.to_be_bytes();
+    let first = be.iter().position(|b| *b != 0).unwrap_or(31);
+    let sig = &be[first..];
+    let mut h = String::from("0x");
+    if sig.len() <= 6 {
+        for b in sig {
+            h.push(char::from_digit((b >> 4) as u32, 16).unwrap());
+            h.push(char::from_digit((b & 15) as u32, 16).unwrap());
+        }
+    } else {
+        for b in &sig[..3] {
+            h.push(char::from_digit((b >> 4) as u32, 16).unwrap());
+            h.push(char::from_digit((b & 15) as u32, 16).unwrap());
+        }
+        h.push('\u{2026}');
+        for b in &sig[sig.len() - 3..] {
+            h.push(char::from_digit((b >> 4) as u32, 16).unwrap());
+            h.push(char::from_digit((b & 15) as u32, 16).unwrap());
+        }
+    }
+    h
+}
+
+/// `|after - before|` and which way it went.
+fn signed_delta(before: crate::sim::U256, after: crate::sim::U256)
+    -> (crate::sim::U256, char)
+{
+    if after.lt(before) {
+        (before.wrapping_sub(after).0, '-')
+    } else {
+        (after.wrapping_sub(before).0, '+')
+    }
+}
+
+/// What the engine found, as the pairs of strings a screen draws.
+///
+/// Built as owned strings because `Change` borrows them and the panel holds
+/// the borrow until the frame is composed. The sign convention is the one
+/// `headline_from` reads: a leading '-' means value leaving, and the subject
+/// "your ETH" means the account that is about to sign.
+fn render_changes(sim: &crate::sim::SimResult, me: &[u8; 20]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for c in sim.changes() {
+        if c.kind == crate::sim::CH_BALANCE {
+            let (mag, sign) = signed_delta(c.before, c.after);
+            let subject = if &c.account == me {
+                String::from("your ETH")
+            } else {
+                format!("{} ETH", short_addr(&c.account))
+            };
+            out.push((subject,
+                      format!("{}{}", sign,
+                              wallet::format_ether(&mag.to_be_bytes(), 18))));
+        } else {
+            out.push((format!("{} @{}", short_addr(&c.account), short_word(c.key)),
+                      format!("{} \u{2192} {}", short_word(c.before), short_word(c.after))));
+        }
+    }
+    out
+}
+
 fn group_thousands(n: u64) -> String {
     let d = n.to_string();
     let mut out = String::with_capacity(d.len() + d.len() / 3);
@@ -652,11 +736,17 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
             //
             // The strings the effect borrows are built here, before the
             // summary, because the summary holds references into them.
-            let sim = if view.data_len == 0 {
+            // Simulate whenever a witness is in hand, calldata or not. A
+            // transfer to a CONTRACT runs its code and moves two balances,
+            // and calling that "a plain transfer, nothing else happens" is
+            // the one thing the ValueTransfer screen must never be wrong
+            // about. With no witness there is nothing to run against, and a
+            // transfer with no calldata is then exactly what it says.
+            let sender = wallet::address(c.seed.as_slice(), path_slice(path, n))
+                .unwrap_or([0u8; 20]);
+            let sim = if c.witness.is_empty() && view.data_len == 0 {
                 None
             } else {
-                let sender = wallet::address(c.seed.as_slice(), path_slice(path, n))
-                    .unwrap_or([0u8; 20]);
                 let (status, r) = crate::sim::run(&c.witness, bytes, &sender);
                 log::info!(
                     "ledger: simulate -> {:?} (witness {} bytes, wit={} tx={})",
@@ -666,6 +756,8 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                         "ledger: {} gas {}, SLOAD {}, SSTORE {}, LOG {}, calls {} (depth {})",
                         if r.reverted != 0 { "REVERTED" } else { "success" },
                         r.gas_used, r.n_sload, r.n_sstore, r.n_logs, r.n_calls, r.max_depth);
+                    log::info!("ledger: {} change(s), {} not shown",
+                        r.n_changes, r.changes_dropped);
                 }
                 c.verdict = Some(crate::sim::encode_verdict(status, &r));
                 Some((status, r))
@@ -683,6 +775,18 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
             c.witness_want = 0;
             let gas_used = sim.as_ref().map(|(_, r)| group_thousands(r.gas_used))
                 .unwrap_or_default();
+            // The strings first, then the borrows: `Change` holds &str into
+            // `owned`, and the screen holds the `Change`s.
+            let owned = sim.as_ref()
+                .filter(|(st, _)| *st == crate::sim::SimStatus::Ok)
+                .map(|(_, r)| render_changes(r, &sender))
+                .unwrap_or_default();
+            let changes: Vec<eita_screens::Change> = owned.iter()
+                .map(|(subject, delta)| eita_screens::Change {
+                    subject: subject.as_str(),
+                    delta: delta.as_str(),
+                })
+                .collect();
             let effect = match &sim {
                 None => eita_screens::Effect::ValueTransfer,
                 Some((crate::sim::SimStatus::Ok, r)) if r.reverted != 0 =>
@@ -690,7 +794,9 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                         reason: "the transaction fails; the fee is still charged",
                     },
                 Some((crate::sim::SimStatus::Ok, _)) =>
-                    eita_screens::Effect::Simulated { changes: &[], gas_used: &gas_used },
+                    eita_screens::Effect::Simulated {
+                        changes: &changes, gas_used: &gas_used,
+                    },
                 Some((status, _)) =>
                     eita_screens::Effect::Unsimulated { why: status.why() },
             };
