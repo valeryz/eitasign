@@ -1,4 +1,4 @@
-# eita-dabao — an Ethereum clear-signing wallet on bao1x
+# EitaSign — an Ethereum clear-signing wallet on RISC-V
 
 A hardware wallet that does not ask you to trust a decoded summary of a transaction: it
 **executes** the transaction on-device against a supplied witness and shows you the effect
@@ -6,6 +6,44 @@ it actually has on chain state, then signs.
 
 The engine is [eita-evm](https://github.com/valeryz/eita-evm) — an EVM specified in Lean 4
 with native handlers emitted from the spec — pinned here as a submodule.
+
+## Try it in a minute
+
+No board needed for this part. The same C that the firmware compiles also runs on a
+laptop, so the central claim is checkable from a clean clone:
+
+```sh
+git clone --recurse-submodules https://github.com/valeryz/eitasign
+cd eitasign/app/host && make sim
+./build/sim_check ../../samples/safe_getthreshold.wit
+```
+
+`samples/safe_getthreshold.wit` is a real witness taken from Sepolia: four account proofs
+and two storage proofs, each checked against the block's state root, and the block header
+re-encoded to its own hash. Inside it is a call to a Safe — a proxy that `DELEGATECALL`s a
+22 KB singleton. You should see:
+
+```
+bundle 37725 bytes, candidate transaction 43 bytes
+status: ok
+  outcome     success
+  gas used    7224
+  SLOAD       2
+  calls       1 (max depth 1)
+  returned    32 bytes: 0x...0001
+```
+
+Nothing there asked a node anything. The proofs were verified first, the EVM then executed
+the call against that verified state, and `0x...0001` is the Safe's threshold — the same
+answer `eth_call` gives on Sepolia, byte for byte. Corrupt any byte of the bundle and the
+status is a refusal, not a wrong answer.
+
+The signing core is checked the same way, against vectors somebody else computed:
+
+```sh
+cd ../wallet && make test      # sha512, bip32, signing, tx decode, eip-712, safe-tx
+```
+
 
 ## What lives where
 

@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EitaSign — explainer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..700&family=Archivo+Expanded:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+/* ---------------------------------------------------------------------------
+   The subject is a device with an electrophoretic screen, so the explainer is
+   drawn the way that screen draws: no hue at all, four ink levels, and the
+   scene change is the panel's own refresh flash rather than a slide or a fade.
+   E-paper white is COOL (it is a titanium-dioxide suspension, not paper), so
+   the base is a grey-white, never cream.
+   --------------------------------------------------------------------------- */
+:root{
+  --paper:#dcdcd7;        /* the panel at rest */
+  --paper-lit:#e9e9e4;    /* a fresh area, just after refresh */
+  --ink:#16171a;          /* the pigment, which is not pure black */
+  --ink-mid:#5c5e63;
+  --ink-faint:#9b9da1;
+  --stage-w:1920px;
+  --stage-h:1080px;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:#0c0c0d;overflow:hidden}
+body{
+  font-family:'Archivo',system-ui,sans-serif;
+  font-variation-settings:'wdth' 100;
+  color:var(--ink);
+  display:grid;place-items:center;
+}
+
+/* A fixed 1920x1080 stage scaled to the window, so a screen recording of the
+   window is pixel-exact whatever the display. */
+#stage{
+  width:var(--stage-w); height:var(--stage-h);
+  position:relative; overflow:hidden;
+  background:var(--paper);
+  transform-origin:center center;
+}
+
+/* The 1-bit dither. A real 1-bit panel has no grey, it has a checkerboard;
+   this is that checkerboard, at a size that survives video compression. */
+.dither{
+  background-image:
+    linear-gradient(45deg,var(--ink) 25%,transparent 25%,transparent 75%,var(--ink) 75%),
+    linear-gradient(45deg,var(--ink) 25%,transparent 25%,transparent 75%,var(--ink) 75%);
+  background-size:6px 6px;
+  background-position:0 0,3px 3px;
+  opacity:.14;
+}
+/* 45-degree hatch: how 1-bit graphics have always said "contents unknown". */
+.hatch{
+  background-image:repeating-linear-gradient(45deg,
+    var(--ink) 0 2px, transparent 2px 9px);
+  opacity:.5;
+}
+
+.scene{
+  position:absolute; inset:0;
+  padding:96px 120px;
+  display:none;
+  flex-direction:column;
+}
+.scene.on{display:flex}
+
+/* Type scale: 16 / 21 / 28 / 37 / 50 / 67 / 118, a 1.333 fourth. */
+.kicker{font-size:21px;letter-spacing:.01em;color:var(--ink-mid);margin-bottom:18px}
+h1{
+  font-family:'Archivo Expanded','Archivo',sans-serif;
+  font-weight:700; font-size:118px; line-height:.92;
+  letter-spacing:-.02em;
+}
+h2{
+  font-family:'Archivo Expanded','Archivo',sans-serif;
+  font-weight:600; font-size:67px; line-height:1.0;
+  letter-spacing:-.015em; max-width:17ch;
+}
+h3{font-family:'Archivo Expanded','Archivo',sans-serif;font-weight:600;font-size:37px;line-height:1.1}
+p{font-size:28px;line-height:1.45;max-width:46ch;color:var(--ink-mid)}
+p strong{color:var(--ink);font-weight:600}
+.lede{font-size:37px;line-height:1.35;max-width:34ch;color:var(--ink)}
+.mono{font-family:ui-monospace,'SF Mono',Menlo,monospace;font-variant-ligatures:none}
+
+/* The recurring motif: the device's own panel, 480x280 in its real aspect. */
+.panel{
+  width:720px; height:420px;
+  background:var(--paper-lit);
+  border:3px solid var(--ink);
+  padding:30px 34px;
+  position:relative;
+  display:flex; flex-direction:column;
+  box-shadow:14px 14px 0 rgba(22,23,26,.18);
+}
+.panel .bezel{position:absolute;inset:-3px;border:3px solid var(--ink);pointer-events:none}
+.panel-title{font-family:'Archivo Expanded',sans-serif;font-weight:600;font-size:24px;letter-spacing:.02em;
+  padding-bottom:12px;border-bottom:3px solid var(--ink);margin-bottom:18px}
+.row{display:flex;justify-content:space-between;gap:20px;font-size:25px;padding:7px 0;line-height:1.25}
+.row dt{color:var(--ink-mid)}
+.row dd{font-family:ui-monospace,Menlo,monospace;text-align:right;word-break:break-all}
+
+/* Inversion is the alarm state. The panel can do it; a colour would be a lie. */
+.invert{background:var(--ink);color:var(--paper-lit);border-color:var(--paper-lit)}
+.invert .panel-title{border-color:var(--paper-lit)}
+.invert .row dt{color:#b9bbc0}
+.invert .bezel{border-color:var(--ink)}
+
+.split{display:flex;gap:90px;align-items:center;flex:1}
+.col{flex:1;min-width:0}
+.stack{display:flex;flex-direction:column;gap:26px}
+
+/* The proof chain, drawn as stacked slabs that each sit on the one below. */
+.slab{
+  border:3px solid var(--ink); padding:18px 24px; background:var(--paper-lit);
+  display:flex; justify-content:space-between; align-items:baseline; gap:24px;
+}
+.slab .what{font-family:'Archivo Expanded',sans-serif;font-weight:600;font-size:29px}
+.slab .how{font-size:21px;color:var(--ink-mid);text-align:right}
+.slab.weak{background:transparent;border-style:dashed}
+
+.tick{display:flex;gap:16px;align-items:flex-start;font-size:26px;line-height:1.35;margin-bottom:14px}
+.tick b{font-family:'Archivo Expanded',sans-serif;font-weight:700;flex:none;width:1.2em}
+
+.foot{position:absolute;left:120px;right:120px;bottom:54px;display:flex;
+  justify-content:space-between;align-items:baseline;font-size:19px;color:var(--ink-faint)}
+.foot .n{font-family:ui-monospace,Menlo,monospace}
+
+/* The refresh flash: black, then white, then the new scene. What an SSD1677
+   actually does when it clears a frame. */
+#flash{position:absolute;inset:0;pointer-events:none;opacity:0;background:var(--ink)}
+#flash.go{animation:refresh 420ms steps(1,end) forwards}
+@keyframes refresh{
+  0%{opacity:1;background:var(--ink)}
+  38%{opacity:1;background:var(--ink)}
+  39%{opacity:1;background:#f2f2ee}
+  76%{opacity:1;background:#f2f2ee}
+  77%{opacity:0}
+  100%{opacity:0}
+}
+@media (prefers-reduced-motion:reduce){
+  #flash.go{animation:none}
+}
+
+/* Hex that fills, one row at a time, when a scene opens. */
+.hexwrap{font-family:ui-monospace,Menlo,monospace;font-size:23px;line-height:1.75;color:var(--ink-mid)}
+.hexwrap .hl{color:var(--ink);background:rgba(22,23,26,.1)}
+
+#hint{position:fixed;bottom:14px;right:18px;color:#5a5a5c;font-size:13px;letter-spacing:.04em}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="flash"></div>
+
+  <!-- 1 ------------------------------------------------------------------ -->
+  <section class="scene on">
+    <div style="flex:1;display:flex;flex-direction:column;justify-content:center">
+      <h1>EitaSign</h1>
+      <p class="lede" style="margin-top:34px">A hardware wallet that reads the
+      transaction before you sign it — because it runs the transaction.</p>
+    </div>
+    <div class="foot"><span>Ethereum clear signing on RISC-V</span><span class="n">bao1x · RV32IMAC · 350 MHz</span></div>
+  </section>
+
+  <!-- 2 ------------------------------------------------------------------ -->
+  <section class="scene">
+    <div class="split">
+      <div class="col">
+        <div class="kicker">What a hardware wallet shows you today</div>
+        <h2>You approve a number nobody can read.</h2>
+        <p style="margin-top:30px">The device holds the key, so it cannot be
+        stolen. But it signs whatever the laptop hands it, and the laptop
+        decides what the screen says.</p>
+      </div>
+      <div class="col" style="display:grid;place-items:center">
+        <div class="panel invert">
+          <div class="bezel"></div>
+          <div class="panel-title">Blind signing</div>
+          <dl style="flex:1;display:flex;flex-direction:column;justify-content:center">
+            <div class="row"><dt>Hash</dt></div>
+            <div class="row mono" style="font-size:26px;display:block;word-break:break-all;line-height:1.45">
+              0x7f3a9c21e0b4&#8203;5d8e6a1f20c7&#8203;b93d4e5f8a01&#8203;c6d2f7b48e93</div>
+          </dl>
+          <div class="row" style="border-top:3px solid var(--paper-lit);margin-top:10px"><dt>Approve?</dt><dd>&#9664; reject &#9679; sign &#9654;</dd></div>
+        </div>
+      </div>
+    </div>
+    <div class="foot"><span>The key is safe. The intent is not.</span><span class="n">01</span></div>
+  </section>
+
+  <!-- 3 ------------------------------------------------------------------ -->
+  <section class="scene">
+    <div class="kicker">First move: stop trusting the host's description</div>
+    <h2>Decode the bytes on the device.</h2>
+    <div class="split" style="margin-top:40px">
+      <div class="col">
+        <div class="hexwrap" id="hex3"></div>
+      </div>
+      <div class="col" style="display:grid;place-items:center">
+        <div class="panel">
+          <div class="bezel"></div>
+          <div class="panel-title">Transaction</div>
+          <dl>
+            <div class="row"><dt>Chain</dt><dd>11155111</dd></div>
+            <div class="row"><dt>Nonce</dt><dd>2</dd></div>
+            <div class="row"><dt>To</dt><dd>0x4e1dcf7a…</dd></div>
+            <div class="row"><dt>Value</dt><dd>0 ETH</dd></div>
+            <div class="row"><dt>Gas limit</dt><dd>300,000</dd></div>
+            <div class="row"><dt>Calldata</dt><dd>488 bytes</dd></div>
+          </dl>
+        </div>
+      </div>
+    </div>
+    <div class="foot"><span>The device re-encodes what it read and compares it to what it was sent, byte for byte.</span><span class="n">02</span></div>
+  </section>
+
+  <!-- 4 ------------------------------------------------------------------ -->
+  <section class="scene">
+    <div class="split">
+      <div class="col">
+        <div class="kicker">But decoding is not understanding</div>
+        <h2>488 bytes of calldata don't say what they do.</h2>
+        <p style="margin-top:30px">A contract call's meaning is in the
+        <strong>contract</strong>, not the call. To know what signing does, you
+        have to execute it — and the only honest place to execute it is the
+        device holding the key.</p>
+      </div>
+      <div class="col" style="display:grid;place-items:center">
+        <div style="width:720px;height:420px;border:3px solid var(--ink);position:relative;background:var(--paper-lit)">
+          <div class="hatch" style="position:absolute;inset:0"></div>
+          <div style="position:absolute;inset:0;display:grid;place-items:center">
+            <div style="background:var(--paper-lit);border:3px solid var(--ink);padding:22px 30px;font-family:'Archivo Expanded',sans-serif;font-weight:600;font-size:31px;text-align:center">
+              calldata 0x6a761202…<br>
+              <span style="font-family:'Archivo',sans-serif;font-weight:400;font-size:24px;color:var(--ink-mid)">effect: unknown</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="foot"><span>Clear signing is an execution problem, not a parsing problem.</span><span class="n">03</span></div>
+  </section>
+
+  <!-- 5 ------------------------------------------------------------------ -->
+  <section class="scene">
+    <div class="kicker">So the EVM goes on the chip</div>
+    <h2>An EVM specified in Lean 4, compiled to RISC-V.</h2>
+    <div class="split" style="margin-top:36px">
+      <div class="col stack">
+        <div class="slab"><span class="what">Lean 4 specification</span><span class="how">the semantics, stated once</span></div>
+        <div class="slab"><span class="what">Generated C</span><span class="how">handlers emitted from the spec</span></div>
+        <div class="slab"><span class="what">RV32IMAC</span><span class="how">runs on the wallet, 2 MiB SRAM</span></div>
+      </div>
+      <div class="col" style="display:grid;place-items:center">
+        <div class="panel">
+          <div class="bezel"></div>
+          <div class="panel-title">Execution trace</div>
+          <dl>
+            <div class="row"><dt>Proxy</dt><dd>0x14f2982d…</dd></div>
+            <div class="row"><dt>&#8627; DELEGATECALL</dt><dd>22 KB singleton</dd></div>
+            <div class="row"><dt>SLOAD</dt><dd>2</dd></div>
+            <div class="row"><dt>Depth</dt><dd>1</dd></div>
+            <div class="row"><dt>Gas used</dt><dd>7,224</dd></div>
+          </dl>
+        </div>
+      </div>
+    </div>
+    <div class="foot"><span>The same engine, the same answers, on a 350 MHz core.</span><span class="n">04</span></div>
+  </section>
+
+  <!-- 6 ------------------------------------------------------------------ -->
+  <section class="scene">
+    <div class="kicker">Executing needs state, and the device has no chain</div>
+    <h2>So the host sends state, and the device refuses to believe it.</h2>
+    <div class="split" style="margin-top:36px">
+      <div class="col stack">
+        <div class="slab"><span class="what">Account proofs</span><span class="how">4 accounts, Merkle-Patricia</span></div>
+        <div class="slab"><span class="what">Storage proofs</span><span class="how">2 slots, against each storage root</span></div>
+        <div class="slab"><span class="what">Contract code</span><span class="how">hashed, matched to the account</span></div>
+        <div class="slab"><span class="what">Block header</span><span class="how">re-encoded &#8594; the block hash</span></div>
+      </div>
+      <div class="col">
+        <p>Every byte the device executes against is walked back to a block
+        hash it can check. A host that lies about one storage slot produces a
+        root that doesn't match, and the device refuses rather than showing a
+        confident wrong answer.</p>
+        <p style="margin-top:28px"><strong>37,725 bytes</strong> of witness for
+        one Safe call — carried over USB in chunks, verified before a single
+        opcode runs.</p>
+      </div>
+    </div>
+    <div class="foot"><span>The witness also carries the candidate transaction, which is compared to the bytes being signed — never used as their source.</span><span class="n">05</span></div>
+  </section>
+
+  <!-- 7 ------------------------------------------------------------------ -->
+  <section class="scene">
+    <div class="split">
+      <div class="col">
+        <div class="kicker">The result, on glass</div>
+        <h2>What you approve is what it does.</h2>
+        <p style="margin-top:30px">Executed on the device against verified
+        state. Cross-checked afterwards against the chain's own
+        <span class="mono">eth_call</span>: the same 32 bytes.</p>
+      </div>
+      <div class="col" style="display:grid;place-items:center">
+        <div class="panel">
+          <div class="bezel"></div>
+          <div class="panel-title">Simulated effect</div>
+          <dl>
+            <div class="row"><dt>Outcome</dt><dd>success</dd></div>
+            <div class="row"><dt>Returns</dt><dd>1</dd></div>
+            <div class="row"><dt>Storage written</dt><dd>none</dd></div>
+            <div class="row"><dt>Logs</dt><dd>none</dd></div>
+            <div class="row"><dt>Gas</dt><dd>7,224</dd></div>
+          </dl>
+          <div class="row" style="border-top:3px solid var(--ink);margin-top:10px"><dt>Approve?</dt><dd>&#9664; reject &#9679; sign &#9654;</dd></div>
+        </div>
+      </div>
+    </div>
+    <div class="foot"><span>Verified state in, real execution, the effect on screen.</span><span class="n">06</span></div>
+  </section>
+
+  <!-- 8 ------------------------------------------------------------------ -->
+  <section class="scene">
+    <div class="kicker">What is proved, and what is not</div>
+    <h2>The honest version.</h2>
+    <div class="split" style="margin-top:30px">
+      <div class="col">
+        <div class="tick"><b>&#10003;</b><span><strong>Proved in Lean.</strong> The EVM semantics the handlers are generated from.</span></div>
+        <div class="tick"><b>&#10003;</b><span><strong>Checked on device.</strong> Merkle proofs to a block hash; the re-encode of every decoded transaction.</span></div>
+        <div class="tick"><b>&#10003;</b><span><strong>Agrees with consensus.</strong> Execution output equals <span class="mono">eth_call</span>, byte for byte.</span></div>
+      </div>
+      <div class="col">
+        <div class="tick"><b>&#8212;</b><span><strong>Trusted, not proved.</strong> secp256k1, the hand-written SHA-512 and BIP-32, held only to published vectors.</span></div>
+        <div class="tick"><b>&#8212;</b><span><strong>Not hardened.</strong> The keystore is in developer mode, so this key must not hold value.</span></div>
+        <div class="tick"><b>&#8212;</b><span><strong>Not yet proved.</strong> That the compiled RISC-V refines the Lean spec.</span></div>
+      </div>
+    </div>
+    <div class="foot"><span>A wallet that overstates what it knows is the thing we are trying to replace.</span><span class="n">07</span></div>
+  </section>
+
+  <!-- 9 ------------------------------------------------------------------ -->
+  <section class="scene">
+    <div style="flex:1;display:flex;flex-direction:column;justify-content:center">
+      <h2 style="max-width:24ch">A $10 RISC-V board, signing what it can explain.</h2>
+      <div style="display:flex;gap:70px;margin-top:52px">
+        <div><div style="font-family:'Archivo Expanded',sans-serif;font-weight:700;font-size:67px">626</div><p style="font-size:21px;max-width:18ch">byte transaction decoded on device</p></div>
+        <div><div style="font-family:'Archivo Expanded',sans-serif;font-weight:700;font-size:67px">37,725</div><p style="font-size:21px;max-width:18ch">byte witness verified before execution</p></div>
+        <div><div style="font-family:'Archivo Expanded',sans-serif;font-weight:700;font-size:67px">99 ms</div><p style="font-size:21px;max-width:18ch">worst USB latency, down from 2,444</p></div>
+      </div>
+      <p class="mono" style="margin-top:58px;font-size:26px;color:var(--ink)">github.com/valeryz/eitasign</p>
+    </div>
+    <div class="foot"><span>EitaSign</span><span class="n">08</span></div>
+  </section>
+</div>
+
+<div id="hint">&#8592; &#8594; or space &middot; press A to autoplay</div>
+
+<script>
+const stage  = document.getElementById('stage');
+const flash  = document.getElementById('flash');
+const scenes = [...document.querySelectorAll('.scene')];
+let at = 0, timer = null;
+
+function fit(){
+  const s = Math.min(innerWidth / 1920, innerHeight / 1080);
+  stage.style.transform = `scale(${s})`;
+}
+addEventListener('resize', fit); fit();
+
+/* One hex block that fills in, used in scene 3. Kept to a single orchestrated
+   reveal rather than an entrance on every element. */
+const HEX = ['02 f9 02 6e 83 aa 36 a7 02 84 59 68 2f 00',
+             '85 06 fc 23 ac 00 83 04 93 e0 94 14 f2 98',
+             '2d 1a 2f 3c 4b 5d 6e 7f 80 91 a2 b3 c4 d5',
+             '80 b9 01 e8 6a 76 12 02 00 00 00 00 00 00',
+             '00 00 00 00 00 00 00 00 00 00 00 00 00 20'];
+function fillHex(){
+  const el = document.getElementById('hex3'); if (!el) return;
+  el.innerHTML = '';
+  HEX.forEach((line, i) => {
+    const d = document.createElement('div');
+    d.className = i === 3 ? 'hl' : '';
+    d.textContent = line;
+    d.style.visibility = 'hidden';
+    el.appendChild(d);
+    setTimeout(() => { d.style.visibility = 'visible'; }, 120 + i * 110);
+  });
+}
+
+function show(n){
+  n = (n + scenes.length) % scenes.length;
+  flash.classList.remove('go'); void flash.offsetWidth; flash.classList.add('go');
+  setTimeout(() => {
+    scenes[at].classList.remove('on');
+    at = n;
+    scenes[at].classList.add('on');
+    if (at === 2) fillHex();
+  }, 170);
+}
+
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); show(at + 1); }
+  if (e.key === 'ArrowLeft') show(at - 1);
+  if (e.key.toLowerCase() === 'a') autoplay();
+  if (e.key.toLowerCase() === 'h') document.getElementById('hint').style.display = 'none';
+});
+stage.addEventListener('click', () => show(at + 1));
+
+/* Timings are per-scene because the scenes are not equally dense; the numbers
+   are seconds of narration each one needs. */
+const HOLD = [6, 11, 12, 11, 13, 15, 12, 16, 10];
+function autoplay(){
+  if (timer) { clearTimeout(timer); timer = null; return; }
+  document.getElementById('hint').style.display = 'none';
+  const step = () => {
+    timer = setTimeout(() => { show(at + 1); if (at !== scenes.length - 1) step(); },
+                       HOLD[at] * 1000);
+  };
+  step();
+}
+if (location.search.includes('auto')) autoplay();
+</script>
+</body>
+</html>
