@@ -14,9 +14,11 @@ SECP_A := $(SECP)/build/lib/libsecp256k1.a
 # SOURCE, and libsecp256k1.a is a build artifact nobody ships. RECOVERY is the
 # one module this tree needs -- ecdsa_sign_recoverable is how a signature
 # turns into the v byte Ethereum wants -- so the rest stay off and the build
-# stays short.
+# stays short. BUILD_SHARED_LIBS=OFF is not optional: cmake's default here
+# is a .dylib, and the link wants the archive.
 $(SECP_A):
 	cmake -S $(SECP) -B $(SECP)/build -DCMAKE_BUILD_TYPE=Release \
+	  -DBUILD_SHARED_LIBS=OFF \
 	  -DSECP256K1_ENABLE_MODULE_RECOVERY=ON \
 	  -DSECP256K1_BUILD_BENCHMARK=OFF -DSECP256K1_BUILD_TESTS=OFF \
 	  -DSECP256K1_BUILD_EXHAUSTIVE_TESTS=OFF \
