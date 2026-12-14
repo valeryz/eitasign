@@ -486,6 +486,9 @@ def cmd_link(dev):
         print("this build does not answer the link query (so: older than "
               "the one that added it)")
         return None
+    if sw == 0x6985:
+        print("the device is holding a confirmation; press a button first")
+        return None
     if sw != 0x9000 or len(data) < 16:
         print("link query refused: %04x" % sw)
         return None
@@ -494,6 +497,23 @@ def cmd_link(dev):
     print("serial in     %d bytes" % total)
     print("buffered      %d (not yet a whole frame)" % buffered)
     print("assembled     %d of %d" % (assembled, want))
+    if len(data) >= 28:
+        FIELDS = ["sizeof(SimResult)", "offsetof(changes)", "offsetof(n_changes)",
+                  "offsetof(changes_dropped)", "sizeof(SimChange)",
+                  "offsetof(SimChange.before)", "offsetof(SimChange.attr)"]
+        seen, bad = data[16], data[17]
+        c_val = int.from_bytes(data[20:24], "big")
+        r_val = int.from_bytes(data[24:28], "big")
+        if not seen:
+            print("layout        never checked")
+        elif bad == 0:
+            print("layout        ok (the device can simulate)")
+        else:
+            name = FIELDS[bad - 1] if bad - 1 < len(FIELDS) else "field %d" % bad
+            print("layout        MISMATCH in %s: C says %d, Rust says %d"
+                  % (name, c_val, r_val))
+            print("              every confirmation will refuse to simulate "
+                  "until these agree")
     return total, buffered, assembled, want
 
 

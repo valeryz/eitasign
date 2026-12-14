@@ -14,13 +14,28 @@
 //! for want of an allocation at the moment the user is looking at it.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Set only by a successful `check_layout`. `run` refuses until it is, so the
 /// default -- a layout never checked -- is "do not simulate" rather than
 /// "simulate and hope". A screen drawn out of misread bytes is worse than no
 /// screen, which is the whole reason this flag exists.
 static LAYOUT_OK: AtomicBool = AtomicBool::new(false);
+/// Whether the check has run at all, and if it failed, which field and with
+/// what two values. Readable over HID (`hidtalk link`) because a device that
+/// refuses to simulate should be able to say why without a log.
+static LAYOUT_SEEN: AtomicBool = AtomicBool::new(false);
+static LAYOUT_BAD: AtomicU32 = AtomicU32::new(0);
+static LAYOUT_C: AtomicU32 = AtomicU32::new(0);
+static LAYOUT_RUST: AtomicU32 = AtomicU32::new(0);
+
+/// `(ran, failed_field_or_zero, c_value, rust_value)`.
+pub fn layout_report() -> (bool, u32, u32, u32) {
+    (LAYOUT_SEEN.load(Ordering::Acquire),
+     LAYOUT_BAD.load(Ordering::Acquire),
+     LAYOUT_C.load(Ordering::Acquire),
+     LAYOUT_RUST.load(Ordering::Acquire))
+}
 
 /// Mirrors `SimStatus` in app/host/wit_sim.h.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,6 +195,12 @@ pub struct SimResult {
     pub changes: [SimChange; MAX_CHANGES],
     pub n_changes: u32,
     pub changes_dropped: u32,
+    /// Non-zero when events were not recorded on this build: `n_logs` is then
+    /// 0 because nothing counted them, not because none fired. Mirrored here
+    /// because the C has it -- a field missing from this side is a size
+    /// disagreement, which is exactly what `check_layout` refuses to
+    /// simulate through, and exactly what it caught.
+    pub logs_unrecorded: u32,
 }
 
 impl Default for SimResult {
@@ -189,7 +210,7 @@ impl Default for SimResult {
             n_calls: 0, max_depth: 0, ret: [0; 32], ret_len: 0,
             wit_status: 0, tx_status: 0,
             changes: [SimChange::default(); MAX_CHANGES],
-            n_changes: 0, changes_dropped: 0,
+            n_changes: 0, changes_dropped: 0, logs_unrecorded: 0,
         }
     }
 }
@@ -226,6 +247,7 @@ unsafe extern "C" {
 /// host test and would both have been caught here.
 pub fn check_layout() -> Result<(), (&'static str, u32, u32)> {
     let mut c = [0u32; 7];
+    LAYOUT_SEEN.store(true, Ordering::Release);
     unsafe { eita_sim_layout(c.as_mut_ptr()) };
     let want: [(&'static str, u32, u32); 7] = [
         ("sizeof(SimResult)", c[0], core::mem::size_of::<SimResult>() as u32),
@@ -239,9 +261,15 @@ pub fn check_layout() -> Result<(), (&'static str, u32, u32)> {
         ("offsetof(SimChange.attr)", c[6],
          core::mem::offset_of!(SimChange, attr) as u32),
     ];
-    for (what, in_c, in_rust) in want {
+    for (i, (what, in_c, in_rust)) in want.iter().enumerate() {
         if in_c != in_rust {
-            return Err((what, in_c, in_rust));
+            // Recorded, not just returned: the startup log is silent whenever
+            // the app was started from the boot console, which is most of the
+            // time on this board. `hidtalk link` reads this.
+            LAYOUT_BAD.store(i as u32 + 1, Ordering::Release);
+            LAYOUT_C.store(*in_c, Ordering::Release);
+            LAYOUT_RUST.store(*in_rust, Ordering::Release);
+            return Err((what, *in_c, *in_rust));
         }
     }
     LAYOUT_OK.store(true, Ordering::Release);

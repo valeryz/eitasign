@@ -915,7 +915,7 @@ extern "C" fn hook_build_marker(_ctx: *mut c_void, out: *mut u8, cap: usize,
 /// started from the boot console.
 extern "C" fn hook_link_stats(ctx: *mut c_void, out: *mut u8, cap: usize,
                               len: *mut usize) -> i32 {
-    if cap < 16 {
+    if cap < 28 {
         return -1;
     }
     let c = unsafe { &mut *(ctx as *mut Ctx) };
@@ -923,14 +923,24 @@ extern "C" fn hook_link_stats(ctx: *mut c_void, out: *mut u8, cap: usize,
         Some(l) => l.counters(),
         None => (0, 0, 0, 0),
     };
-    let mut b = [0u8; 16];
+    // ... and whether the device is able to simulate at all. A layout
+    // disagreement between this crate's mirror of SimResult and the C that
+    // defines it makes every confirmation say "the device's own result
+    // layout did not check out", and the detail only ever went to a log that
+    // is silent whenever the app was started from the boot console.
+    let (seen, bad, c_val, r_val) = crate::sim::layout_report();
+    let mut b = [0u8; 28];
     b[0..4].copy_from_slice(&total.to_be_bytes());
     b[4..8].copy_from_slice(&buffered.to_be_bytes());
     b[8..12].copy_from_slice(&assembled.to_be_bytes());
     b[12..16].copy_from_slice(&want.to_be_bytes());
+    b[16] = if seen { 1 } else { 0 };
+    b[17] = bad as u8;
+    b[20..24].copy_from_slice(&c_val.to_be_bytes());
+    b[24..28].copy_from_slice(&r_val.to_be_bytes());
     unsafe {
-        core::ptr::copy_nonoverlapping(b.as_ptr(), out, 16);
-        *len = 16;
+        core::ptr::copy_nonoverlapping(b.as_ptr(), out, 28);
+        *len = 28;
     }
     0
 }
