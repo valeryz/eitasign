@@ -63,5 +63,43 @@ check("a magic split across two reads waits", w.take_request(a), None)
 a += b"1" + (3).to_bytes(4, "big") + b"xyz"
 check("  and completes on the next", w.take_request(a), b"xyz")
 
+
+# --- receipts -----------------------------------------------------------
+#
+# The device's receipt is what makes the transfer stop-and-wait; the sender
+# resends from the count in it, so misreading one costs a wedged transfer.
+
+def acked(n):
+    return bytearray(w.MAGIC_ACK + (4).to_bytes(4, "big") + n.to_bytes(4, "big"))
+
+a = acked(480)
+check("a receipt is read", w.take_ack(a), 480)
+check("  and consumed", len(a), 0)
+
+a = bytearray(b"junk") + acked(0)
+check("rubbish before a receipt is skipped", w.take_ack(a), 0)
+
+# Several can queue up while a chunk is in flight; only the latest says
+# anything, because a receipt counts everything the device holds.
+a = acked(480) + acked(960) + acked(1440)
+check("the latest of several receipts wins", w.take_ack(a), 1440)
+check("  and all of them are consumed", len(a), 0)
+
+a = acked(96)[:8]
+check("half a receipt waits", w.take_ack(a), None)
+a += (96).to_bytes(4, "big")
+check("  and completes on the next read", w.take_ack(a), 96)
+
+# The device answers heartbeats on the same wire, so those bytes sit between
+# receipts and must not be mistaken for one.
+a = bytearray(w.MAGIC_HERE + (0).to_bytes(4, "big")) + acked(512)
+check("a device hello between receipts is skipped", w.take_ack(a), 512)
+
+a = bytearray(w.MAGIC_ACK + (99).to_bytes(4, "big")) + acked(7)
+check("a receipt with the wrong payload size is refused", w.take_ack(a), 7)
+
+a = bytearray(w.MAGIC_HERE + (0).to_bytes(4, "big"))
+check("a hello alone is not a receipt", w.take_ack(a), None)
+
 print("---\n%d ok, %d failed" % (ok, fail))
 sys.exit(1 if fail else 0)

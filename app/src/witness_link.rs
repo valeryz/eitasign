@@ -17,10 +17,12 @@
 //!
 //! ## Framing
 //!
-//! Both directions: a 4-byte magic, a 4-byte big-endian length, the payload.
+//! Every frame: a 4-byte magic, a 4-byte big-endian length, the payload.
 //!
 //!   device -> host   "EWQ1"  tx_len   the exact transaction bytes to be signed
-//!   host -> device   "EWR1"  len      the witness bundle
+//!   host -> device   "EWS1"  4        a bundle of this many bytes follows
+//!   host -> device   "EWC1"  len      one piece of it
+//!   device -> host   "EWA1"  4        how many bundle bytes the device holds
 //!   host -> device   "EWH1"  0        a daemon is listening (twice a second)
 //!   device -> host   "EWD1"  0        the device is listening (answering EWH1)
 //!
@@ -37,28 +39,58 @@
 //! never be found. With them the device waits only when it has just heard
 //! one, and the cost when nobody is listening is nothing at all.
 //!
-//! They also keep the pipe busy, which matters for a reason given below.
-//!
 //! Big-endian because every other length on this wire is, and a reader that
 //! has to remember which way round each field goes gets one wrong eventually.
 //!
 //! A reader resynchronises by hunting for the magic, so stray bytes -- a
-//! terminal that was connected earlier, the daemon's own trailing padding --
-//! cost a few discarded bytes and nothing else.
+//! terminal that was connected earlier, a chunk from a transfer that was
+//! abandoned -- cost a few discarded bytes and nothing else.
 //!
-//! ## Why the daemon pads, and why it heartbeats
+//! ## Why the bundle is chunked and acknowledged
 //!
-//! The USB service hands a parked listener whatever has queued, but only when
-//! the NEXT serial interrupt arrives: data that lands with nothing behind it
-//! waits for something behind it. `serial_flush()` exists to force that, and
-//! cannot be used -- its handler in xous-core copies into a zero-length Vec
-//! with `copy_from_slice`, which panics the USB service rather than flushing
+//! Because this channel loses data when two writes are in flight, and the
+//! loss is in the USB service, not in the timing. In `services/usb-bao1x`,
+//! the interrupt handler does:
+//!
+//! ```ignore
+//! if let Ok(count) = serial.read(&mut usb.serial_rx) {
+//!     xous::try_send_message(usb.conn, scalar(IrqSerialRx, count)).ok();
+//! }
+//! ```
+//!
+//! `usb.serial_rx` is ONE buffer, `[u8; SERIAL_MAX_PACKET_SIZE]`, shared with
+//! the main loop, which copies `cu.serial_rx[..valid_bytes]` out when it gets
+//! the message. Nothing synchronises the two. A second packet that arrives
+//! before the main loop has copied the first overwrites it -- and the send is
+//! `try_send_message(..).ok()`, which drops the notification outright when the
+//! server's queue is full. So a burst does not arrive slowly; most of it does
+//! not arrive at all.
+//!
+//! That is why an 8-byte heartbeat every 500 ms always worked while a 38 KB
+//! bundle vanished completely, and why pacing the writes did not help: 512
+//! bytes with a 4 ms gap is still eight packets back to back, and seven of
+//! them land on top of each other.
+//!
+//! The fix that does not require changing the service is to have only one
+//! write in flight at a time. The daemon announces a length, then sends one
+//! chunk and waits for the device's receipt before sending the next. The
+//! receipt is sent from this file, after `serial_wait_binary` has returned --
+//! which is to say after the main loop has already copied the bytes out of
+//! that shared buffer. So the acknowledgement does not merely pace the
+//! sender; it proves the hazard has passed.
+//!
+//! A chunk may be up to a packet: `SERIAL_MAX_PACKET_SIZE` is 512 here, not
+//! 64, so a 38 KB bundle is about 80 round trips rather than 600.
+//!
+//! The receipt carries a count rather than an index so that a daemon can tell
+//! a lost chunk from a slow one and resume from exactly where the device got
+//! to, without either side keeping a window.
+//!
+//! `serial_flush()` would be the honest way to push a tail through and cannot
+//! be used: its handler in xous-core copies into a zero-length Vec with
+//! `copy_from_slice`, which panics the USB service rather than flushing it
 //! (the interrupt path next to it uses `extend_from_slice` and is correct).
 //!
-//! So the daemon writes a block of zeroes after each frame, which pushes the
-//! real tail through and is itself discarded by the resynchroniser -- and the
-//! heartbeat means there is almost always something behind anything anyway.
-
 // AtomicU32, not U64: rv32 has no 64-bit atomics. Milliseconds in 32 bits
 // wrap after 49 days, and `daemon_seen` compares a two-second window, so a
 // wrap costs at worst one missed probe.
@@ -67,23 +99,14 @@ use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[path = "witness_frame.rs"]
+mod frame;
+use frame::{take_frame, Frame, HELLO_FRESH_MS, MAGIC_ACK, MAGIC_HERE, MAGIC_REQ, MAX_BUNDLE};
+
 /// A witness bigger than this is refused rather than accumulated: a length
 /// field is the one part of a frame an attacker controls for free, and the
 /// device has no memory to lose to a made-up one. The largest real bundle
 /// here is about 50 KB.
-const MAX_BUNDLE: usize = 192 * 1024;
-
-const MAGIC_REQ: &[u8; 4] = b"EWQ1";
-const MAGIC_RSP: &[u8; 4] = b"EWR1";
-const MAGIC_HELLO: &[u8; 4] = b"EWH1";
-const MAGIC_HERE: &[u8; 4] = b"EWD1";
-
-/// A heartbeat older than this does not count as a daemon. The daemon sends
-/// one twice a second, so this tolerates three missed beats -- enough for a
-/// daemon busy building a bundle, short enough that a daemon somebody killed
-/// does not keep the device waiting for it.
-const HELLO_FRESH_MS: u32 = 2000;
-
 /// The receiving half. Requests go out through `UsbHid::serial_send` directly,
 /// which does not block; only the reply needs a thread, because the service's
 /// serial read parks until data arrives.
@@ -121,6 +144,10 @@ impl WitnessLink {
             // a daemon that sent nothing at all.
             let mut total: usize = 0;
             let mut reported: usize = 0;
+            // The bundle being assembled, and how many bytes it will be.
+            // `want == 0` means no transfer is in progress.
+            let mut asm: Vec<u8> = Vec::new();
+            let mut want: usize = 0;
             loop {
                 let chunk = usb.serial_wait_binary();
                 if chunk.is_empty() {
@@ -131,7 +158,7 @@ impl WitnessLink {
                 if total >= reported + 8192 {
                     reported = total;
                     log::info!("witness: {total} bytes in from the serial so far \
-                                ({} buffered, last read {})", acc.len(), chunk.len());
+                                ({} of {} assembled)", asm.len(), want);
                 }
                 // Keep what cannot yet be a frame, emit what can.
                 while let Some(frame) = take_frame(&mut acc) {
@@ -146,9 +173,37 @@ impl WitnessLink {
                                 usb.serial_send(&hello).ok();
                             }
                         }
-                        Frame::Bundle(b) => {
-                            if tx.send(b).is_err() {
-                                return; // the ledger thread is gone
+                        Frame::Start(n) => {
+                            log::info!("witness: a daemon is about to send {n} bytes");
+                            asm.clear();
+                            want = n;
+                            send_ack(&usb, 0);
+                        }
+                        Frame::Chunk(at, c) => {
+                            if want == 0 {
+                                // A chunk with no start before it: the daemon
+                                // restarted mid-transfer, or this is the tail
+                                // of one we gave up on. Acknowledge nothing
+                                // and wait for a start.
+                                send_ack(&usb, 0);
+                                continue;
+                            }
+                            // The offset is what makes a retransmission safe.
+                            // A receipt that goes missing makes the daemon
+                            // send a chunk the device already has; without
+                            // this check it would be appended twice and the
+                            // bundle would be quietly wrong, which is far
+                            // worse than a transfer that fails.
+                            if at == asm.len() && asm.len() + c.len() <= want {
+                                asm.extend_from_slice(&c);
+                            }
+                            send_ack(&usb, asm.len() as u32);
+                            if asm.len() >= want {
+                                let done = core::mem::take(&mut asm);
+                                want = 0;
+                                if tx.send(done).is_err() {
+                                    return; // the ledger thread is gone
+                                }
                             }
                         }
                     }
@@ -218,145 +273,20 @@ impl WitnessLink {
     }
 }
 
-/// What came off the wire.
-#[derive(Debug, PartialEq)]
-enum Frame {
-    /// A daemon is listening.
-    Hello,
-    /// A witness bundle.
-    Bundle(Vec<u8>),
-}
 
 /// Is this a magic the device accepts from the host?
-fn inbound_magic(w: &[u8]) -> bool {
-    w == MAGIC_RSP || w == MAGIC_HELLO
-}
 
 /// Pull one complete inbound frame off the front of `acc`, discarding anything
 /// before its magic. Returns None when the front does not yet hold a whole
 /// frame.
-fn take_frame(acc: &mut Vec<u8>) -> Option<Frame> {
-    loop {
-        if acc.len() < 8 {
-            return None;
-        }
-        if !inbound_magic(&acc[..4]) {
-            // Resynchronise: drop up to the next plausible magic, or to the
-            // last three bytes if none is in sight (a magic can straddle two
-            // reads).
-            let next = acc
-                .windows(4)
-                .skip(1)
-                .position(inbound_magic)
-                .map(|p| p + 1);
-            match next {
-                Some(p) => {
-                    acc.drain(..p);
-                }
-                None => {
-                    let keep = acc.len().saturating_sub(3);
-                    acc.drain(..keep);
-                    return None;
-                }
-            }
-            continue;
-        }
-        let is_hello = &acc[..4] == MAGIC_HELLO;
-        let len = u32::from_be_bytes([acc[4], acc[5], acc[6], acc[7]]) as usize;
-        if len > MAX_BUNDLE {
-            log::warn!("witness: a frame claims {len} bytes; refusing it");
-            acc.drain(..4); // past this magic, so the hunt can continue
-            continue;
-        }
-        if acc.len() < 8 + len {
-            return None;
-        }
-        let body = acc[8..8 + len].to_vec();
-        acc.drain(..8 + len);
-        // A heartbeat carries nothing; anything that claims to be one and is
-        // not empty is some other traffic that happens to start with those
-        // four bytes, and is dropped rather than guessed at.
-        if is_hello {
-            return Some(Frame::Hello);
-        }
-        return Some(Frame::Bundle(body));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn framed(body: &[u8]) -> Vec<u8> {
-        let mut v = Vec::new();
-        v.extend_from_slice(MAGIC_RSP);
-        v.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        v.extend_from_slice(body);
-        v
-    }
-
-    fn bundle(b: &[u8]) -> Option<Frame> { Some(Frame::Bundle(b.to_vec())) }
-
-    fn hello() -> Vec<u8> {
-        let mut v = Vec::new();
-        v.extend_from_slice(MAGIC_HELLO);
-        v.extend_from_slice(&0u32.to_be_bytes());
-        v
-    }
-
-    #[test]
-    fn whole_frame() {
-        let mut acc = framed(b"hello");
-        assert_eq!(take_frame(&mut acc), bundle(b"hello"));
-        assert!(acc.is_empty());
-    }
-
-    #[test]
-    fn leading_rubbish_is_skipped() {
-        let mut acc = b"\x00\x00noise".to_vec();
-        acc.extend_from_slice(&framed(b"abc"));
-        assert_eq!(take_frame(&mut acc), bundle(b"abc"));
-    }
-
-    #[test]
-    fn a_partial_frame_waits() {
-        let mut acc = framed(b"abcdef");
-        acc.truncate(10);
-        assert!(take_frame(&mut acc).is_none());
-        assert_eq!(acc.len(), 10, "the partial frame is kept, not eaten");
-    }
-
-    #[test]
-    fn trailing_padding_does_not_produce_a_frame() {
-        let mut acc = framed(b"xy");
-        acc.extend_from_slice(&[0u8; 64]);
-        assert_eq!(take_frame(&mut acc), bundle(b"xy"));
-        assert!(take_frame(&mut acc).is_none());
-        assert!(acc.len() <= 3, "padding collapses to at most a straddling magic");
-    }
-
-    #[test]
-    fn a_heartbeat_between_two_bundles() {
-        let mut acc = hello();
-        acc.extend_from_slice(&framed(b"after"));
-        assert_eq!(take_frame(&mut acc), Some(Frame::Hello));
-        assert_eq!(take_frame(&mut acc), bundle(b"after"));
-    }
-
-    #[test]
-    fn two_frames_in_one_read() {
-        let mut acc = framed(b"one");
-        acc.extend_from_slice(&framed(b"two"));
-        assert_eq!(take_frame(&mut acc), bundle(b"one"));
-        assert_eq!(take_frame(&mut acc), bundle(b"two"));
-    }
-
-    #[test]
-    fn an_absurd_length_is_refused_without_eating_the_next_frame() {
-        let mut acc = Vec::new();
-        acc.extend_from_slice(MAGIC_RSP);
-        acc.extend_from_slice(&u32::MAX.to_be_bytes());
-        acc.extend_from_slice(&framed(b"real"));
-        assert_eq!(take_frame(&mut acc), bundle(b"real"));
-    }
+/// Tell the daemon how many bundle bytes the device holds.
+///
+/// This is the whole flow control. It is sent after every chunk, including
+/// the first, so a daemon never has more than one write in flight.
+fn send_ack(usb: &usb_bao1x::UsbHid, have: u32) {
+    let mut f = Vec::with_capacity(12);
+    f.extend_from_slice(MAGIC_ACK);
+    f.extend_from_slice(&4u32.to_be_bytes());
+    f.extend_from_slice(&have.to_be_bytes());
+    usb.serial_send(&f).ok();
 }

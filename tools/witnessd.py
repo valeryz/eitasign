@@ -285,7 +285,9 @@ def serve(dev, producer, host="127.0.0.1", port=8732):
 # That is what "the dabao calls back to the daemon" means in practice.
 
 MAGIC_REQ = b"EWQ1"      # device -> us: here is a transaction, send a witness
-MAGIC_RSP = b"EWR1"      # us -> device: here is the witness
+MAGIC_START = b"EWS1"    # us -> device: a witness of this many bytes follows
+MAGIC_CHUNK = b"EWC1"    # us -> device: one piece of it
+MAGIC_ACK = b"EWA1"      # device -> us: how many bundle bytes it holds
 MAGIC_HELLO = b"EWH1"    # us -> device: somebody is listening
 MAGIC_HERE = b"EWD1"     # device -> us: the device is listening
 
@@ -355,63 +357,136 @@ def take_request(acc):
         return body
 
 
-def send_bundle(fd, bundle, pace=512, gap=0.004, log=None):
-    """Write a response frame, paced so the device can keep up.
+def take_ack(acc):
+    """The most recent receipt in `acc`, or None, consuming up to its end.
 
-    Pacing is the whole trick, and it is not a guess. The USB service hands a
-    parked listener at most SERIAL_BINARY_BUFLEN (3840) bytes, and only when
-    the NEXT serial interrupt arrives -- `SerialHookBinary` parks the listener
-    and returns nothing, so queued bytes wait for fresh traffic to push them
-    out. Blast 38 KB at it and the device's reader thread cannot re-park
-    between interrupts: the service's queue grows, the burst ends, and
-    whatever is left strands there waiting for an interrupt that never comes.
-    From the device's side that is indistinguishable from a daemon that sent
-    nothing, which is exactly what it looked like.
-
-    So write a little and wait. Each `pace` bytes is 8 USB packets, hence 8
-    interrupts, each able to carry 3840 bytes -- sixty times the amount in
-    flight. The queue stays near empty and nothing can strand.
-
-    `serial_flush()` would be the honest fix and cannot be used: its handler
-    in xous-core copies into a zero-length Vec with `copy_from_slice`, which
-    panics the USB service rather than flushing it.
-
-    Returns the seconds taken, or raises if the port stops accepting.
+    Only the latest matters: a receipt is a count of everything the device
+    holds, not of one chunk, so an older one says strictly less.
     """
-    frame = MAGIC_RSP + len(bundle).to_bytes(4, "big") + bundle
-    sent = 0
-    began = time.time()
-    stalled = 0.0
-    while sent < len(frame):
-        try:
-            n = os.write(fd, frame[sent:sent + pace])
-            sent += n
-            stalled = 0.0
-        except BlockingIOError:
-            time.sleep(0.002)
-            stalled += 0.002
-            # A port that will not take a byte for ten seconds is not slow,
-            # it is gone; saying so beats spinning here until the device
-            # times out and blames the daemon for silence.
-            if stalled > 10.0:
-                raise RuntimeError(
-                    "the serial port stopped accepting after %d of %d bytes"
-                    % (sent, len(frame)))
+    best = None
+    while True:
+        at = acc.find(MAGIC_ACK)
+        if at < 0 or len(acc) < at + 12:
+            if best is not None:
+                return best
+            # Nothing usable. Keep a possible straddling magic and the tail.
+            if at < 0:
+                del acc[:max(0, len(acc) - 3)]
+            return None
+        n = int.from_bytes(acc[at + 4:at + 8], "big")
+        if n != 4:
+            del acc[:at + 4]
             continue
-        time.sleep(gap)
-    # The tail still needs something behind it: the last bytes sit in the
-    # service's queue until one more interrupt arrives. These are discarded
-    # by the device's resynchroniser.
-    for _ in range(4):
-        time.sleep(0.01)
-        try:
-            os.write(fd, b"\x00" * 64)
-        except BlockingIOError:
-            pass
+        best = int.from_bytes(acc[at + 8:at + 12], "big")
+        del acc[:at + 12]
+
+
+def send_bundle(fd, bundle, chunk=480, timeout=2.0, log=None):
+    """Send a witness one acknowledged chunk at a time.
+
+    Chunking is not pacing, and pacing is not enough. This channel loses data
+    whenever two writes are in flight, and the loss is in the USB service, not
+    in the timing. Its interrupt handler does:
+
+        if let Ok(count) = serial.read(&mut usb.serial_rx) {
+            xous::try_send_message(usb.conn, scalar(IrqSerialRx, count)).ok();
+        }
+
+    `usb.serial_rx` is ONE buffer shared with the main loop, which copies
+    `cu.serial_rx[..valid_bytes]` out when it gets that message. Nothing
+    synchronises the two: a second packet arriving before the main loop has
+    copied the first overwrites it, and the notification itself is dropped
+    outright when the server's queue is full. A burst does not arrive slowly;
+    most of it does not arrive at all. That is why an 8-byte heartbeat every
+    500 ms always worked while a 38 KB bundle vanished entirely, and why
+    writing it in 512-byte pieces 4 ms apart changed nothing -- each piece is
+    still eight packets back to back.
+
+    So: announce the length, then send one chunk and wait for the device to
+    say how much it holds before sending the next. The device sends that
+    receipt after `serial_wait_binary` has returned, which is after the main
+    loop has copied the bytes out of the shared buffer -- so the receipt does
+    not merely pace this sender, it proves the hazard has passed.
+
+    The chunk may be up to a packet, and `SERIAL_MAX_PACKET_SIZE` on this
+    board is 512, not 64: a 38 KB bundle is about 80 round trips.
+
+    Because the receipt is a count and not an index, a chunk that goes missing
+    costs one retransmission from exactly where the device got to, and neither
+    side has to keep a window.
+
+    Returns the seconds taken. Raises if the device stops acknowledging.
+    """
+    began = time.time()
+    acc = bytearray()
+
+    def write(frame):
+        sent = 0
+        stalled = 0.0
+        while sent < len(frame):
+            try:
+                sent += os.write(fd, frame[sent:])
+            except BlockingIOError:
+                time.sleep(0.002)
+                stalled += 0.002
+                if stalled > 5.0:
+                    raise RuntimeError("the serial port stopped accepting")
+
+    def wait_for_ack(deadline):
+        """The device's byte count, or None if it went quiet."""
+        while time.time() < deadline:
+            try:
+                data = os.read(fd, 4096)
+            except (BlockingIOError, OSError):
+                data = b""
+            if not data:
+                time.sleep(0.0005)
+                continue
+            acc.extend(data)
+            have = take_ack(acc)
+            if have is not None:
+                return have
+        return None
+
+    write(MAGIC_START + len(bundle).to_bytes(4, "big"))
+    have = wait_for_ack(time.time() + timeout)
+    if have is None:
+        raise RuntimeError("the device did not acknowledge the announcement")
+
+    retries = 0
+    while have < len(bundle):
+        piece = bundle[have:have + chunk]
+        # The offset goes in the frame: a receipt that is lost makes this
+        # resend a chunk the device already has, and without the offset the
+        # device would append it twice and assemble a bundle that is quietly
+        # wrong. A transfer that fails is much better than that.
+        write(MAGIC_CHUNK + (len(piece) + 4).to_bytes(4, "big")
+              + have.to_bytes(4, "big") + piece)
+        got = wait_for_ack(time.time() + timeout)
+        if got is None or got <= have:
+            # Either the chunk or its receipt was lost. Resend from where the
+            # device says it is, which is the only number either side trusts.
+            retries += 1
+            if retries > 40:
+                raise RuntimeError(
+                    "the device stopped at %d of %d bytes" % (have, len(bundle)))
+            # A device that answers 0 to a chunk never saw the announcement
+            # and is waiting for one; resending chunks at it forever would
+            # just burn the retry budget.
+            if retries % 8 == 0:
+                write(MAGIC_START + len(bundle).to_bytes(4, "big"))
+                got = wait_for_ack(time.time() + timeout)
+            if got is not None:
+                have = got
+            continue
+        have = got
+
     took = time.time() - began
     if log:
-        log("wrote %d bytes in %d ms (%.0f KB/s)"
-            % (len(frame), took * 1000, len(frame) / 1024.0 / max(took, 1e-6)))
+        log("the device has all %d bytes: %d chunks in %d ms (%.0f KB/s)%s"
+            % (len(bundle), (len(bundle) + chunk - 1) // chunk, took * 1000,
+               len(bundle) / 1024.0 / max(took, 1e-6),
+               "" if not retries else ", %d resent" % retries))
     return took
 
 
