@@ -764,10 +764,11 @@ extern "C" fn hook_witness_announce(ctx: *mut c_void) {
 /// How long to wait for a daemon on the serial side-channel.
 ///
 /// Measured, not guessed: building a bundle from a public RPC took 1.6 s and
-/// pushing 37 KB took 2.1 s, so four seconds covers the observed case with
-/// room, and a daemon that is not there costs the first signature of a
-/// session a two-second pause and nothing after that.
-const WITNESS_SERIAL_MS: u32 = 4000;
+/// pushing 37 KB over HID took 2.1 s. Twelve seconds is deliberately generous
+/// -- a public RPC having a slow minute should not turn a clear-signing
+/// screen into a blind one -- and it costs nothing when no daemon is there,
+/// because the heartbeat is checked first.
+const WITNESS_SERIAL_MS: u32 = 12000;
 
 
 /// Ask the serial daemon for a witness and wait for it, ANSWERING THE HOST
@@ -1014,7 +1015,12 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
             // transfer with no calldata is then exactly what it says.
             let sender = wallet::address(c.seed.as_slice(), path_slice(path, n))
                 .unwrap_or([0u8; 20]);
-            let sim = if c.witness.is_empty() && view.data_len == 0 {
+            // No witness, nothing to run. Running the simulator on an empty
+            // bundle produced "the witness bundle is malformed" on screen,
+            // which accuses a daemon of sending something broken when in fact
+            // it sent nothing -- the worst kind of error message, because it
+            // points at the wrong half of the system.
+            let sim = if c.witness.is_empty() {
                 None
             } else {
                 let (status, r) = crate::sim::run(&c.witness, bytes, &sender);

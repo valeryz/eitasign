@@ -22,7 +22,14 @@
 //!   device -> host   "EWQ1"  tx_len   the exact transaction bytes to be signed
 //!   host -> device   "EWR1"  len      the witness bundle
 //!   host -> device   "EWH1"  0        a daemon is listening (twice a second)
-//!   device -> host   "EWD1"  0        the device is listening (once, at startup)
+//!   device -> host   "EWD1"  0        the device is listening (answering EWH1)
+//!
+//! EWD1 is an ANSWER, not an announcement: the device sends one when it hears
+//! a heartbeat and has not replied in the last couple of seconds. A daemon
+//! started after the app therefore still learns the device is there, within
+//! half a second -- and, more useful than it sounds, a daemon that hears
+//! nothing back knows the device-to-host direction is broken, without needing
+//! a transaction to discover it with.
 //!
 //! The two heartbeats are not decoration. Without them a device cannot tell
 //! "no daemon" from "a daemon that is slow", so every signature would pay the
@@ -98,15 +105,13 @@ impl WitnessLink {
         let hb = last_hello.clone();
         std::thread::spawn(move || {
             let usb = usb_bao1x::UsbHid::new();
-            // Say so, once. A daemon that logs this has proved the
-            // device-to-host direction before any transaction is involved,
-            // which is worth more than it costs: the first time this channel
-            // was tried it was silent, and there was no way to tell which
-            // half was silent.
             let mut hello = Vec::new();
             hello.extend_from_slice(MAGIC_HERE);
             hello.extend_from_slice(&0u32.to_be_bytes());
+            // Once now, in case a daemon is already listening, and thereafter
+            // in answer to its heartbeat.
             usb.serial_send(&hello).ok();
+            let mut last_answer = Instant::now();
 
             let mut acc: Vec<u8> = Vec::new();
             loop {
@@ -121,6 +126,12 @@ impl WitnessLink {
                         Frame::Hello => {
                             hb.store(born.elapsed().as_millis() as u32 + 1,
                                      Ordering::Relaxed);
+                            // Answer, but not to every beat: twice a second
+                            // in each direction is traffic for nothing.
+                            if last_answer.elapsed().as_millis() >= 2000 {
+                                last_answer = Instant::now();
+                                usb.serial_send(&hello).ok();
+                            }
                         }
                         Frame::Bundle(b) => {
                             if tx.send(b).is_err() {

@@ -438,9 +438,15 @@ def listen(producer, sender, path=None):
                     continue
                 quiet = False
                 accs[pth].extend(data)
-                if pth not in seen_device and MAGIC_HERE in accs[pth]:
+                if MAGIC_HERE in accs[pth] and pth not in seen_device:
                     seen_device.add(pth)
-                    log("%s: the device says it is listening" % pth)
+                    log("%s: the device answered -- both directions work" % pth)
+                # The device's answers are left in the buffer on purpose.
+                # take_request discards everything before a request magic, so
+                # they cost a few bytes and nothing else -- whereas trimming
+                # to the last answer, which an earlier version of this did,
+                # would throw away a REQUEST that arrived just before one.
+
                 while True:
                     tx = take_request(accs[pth])
                     if tx is None:
