@@ -355,29 +355,64 @@ def take_request(acc):
         return body
 
 
-def send_bundle(fd, bundle):
-    """Write a response frame, then padding.
+def send_bundle(fd, bundle, pace=512, gap=0.004, log=None):
+    """Write a response frame, paced so the device can keep up.
 
-    The padding is not decoration. The USB service hands a parked listener
-    whatever has queued only when the NEXT serial interrupt arrives, so the
-    tail of a transfer waits for something behind it; `serial_flush()` would
-    force it and panics the service instead (it copies into a zero-length Vec).
-    The zeroes push the real tail through and the device's resynchroniser
-    discards them.
+    Pacing is the whole trick, and it is not a guess. The USB service hands a
+    parked listener at most SERIAL_BINARY_BUFLEN (3840) bytes, and only when
+    the NEXT serial interrupt arrives -- `SerialHookBinary` parks the listener
+    and returns nothing, so queued bytes wait for fresh traffic to push them
+    out. Blast 38 KB at it and the device's reader thread cannot re-park
+    between interrupts: the service's queue grows, the burst ends, and
+    whatever is left strands there waiting for an interrupt that never comes.
+    From the device's side that is indistinguishable from a daemon that sent
+    nothing, which is exactly what it looked like.
+
+    So write a little and wait. Each `pace` bytes is 8 USB packets, hence 8
+    interrupts, each able to carry 3840 bytes -- sixty times the amount in
+    flight. The queue stays near empty and nothing can strand.
+
+    `serial_flush()` would be the honest fix and cannot be used: its handler
+    in xous-core copies into a zero-length Vec with `copy_from_slice`, which
+    panics the USB service rather than flushing it.
+
+    Returns the seconds taken, or raises if the port stops accepting.
     """
     frame = MAGIC_RSP + len(bundle).to_bytes(4, "big") + bundle
     sent = 0
+    began = time.time()
+    stalled = 0.0
     while sent < len(frame):
         try:
-            sent += os.write(fd, frame[sent:sent + 1024])
+            n = os.write(fd, frame[sent:sent + pace])
+            sent += n
+            stalled = 0.0
         except BlockingIOError:
             time.sleep(0.002)
+            stalled += 0.002
+            # A port that will not take a byte for ten seconds is not slow,
+            # it is gone; saying so beats spinning here until the device
+            # times out and blames the daemon for silence.
+            if stalled > 10.0:
+                raise RuntimeError(
+                    "the serial port stopped accepting after %d of %d bytes"
+                    % (sent, len(frame)))
+            continue
+        time.sleep(gap)
+    # The tail still needs something behind it: the last bytes sit in the
+    # service's queue until one more interrupt arrives. These are discarded
+    # by the device's resynchroniser.
     for _ in range(4):
         time.sleep(0.01)
         try:
             os.write(fd, b"\x00" * 64)
         except BlockingIOError:
             pass
+    took = time.time() - began
+    if log:
+        log("wrote %d bytes in %d ms (%.0f KB/s)"
+            % (len(frame), took * 1000, len(frame) / 1024.0 / max(took, 1e-6)))
+    return took
 
 
 def listen(producer, sender, path=None):
@@ -458,7 +493,10 @@ def listen(producer, sender, path=None):
                         log("could not build one: %s" % e)
                         continue
                     log("sending %d bytes" % len(bundle))
-                    send_bundle(fd, bundle)
+                    try:
+                        send_bundle(fd, bundle, log=log)
+                    except RuntimeError as e:
+                        log("the write did not finish: %s" % e)
             if quiet:
                 time.sleep(0.01)
     except KeyboardInterrupt:

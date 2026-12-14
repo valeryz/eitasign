@@ -114,12 +114,25 @@ impl WitnessLink {
             let mut last_answer = Instant::now();
 
             let mut acc: Vec<u8> = Vec::new();
+            // Progress, so a transfer that stops halfway says where. The
+            // service hands a parked listener at most one page per serial
+            // interrupt and only on the NEXT one, so a burst nobody paces
+            // strands in its queue; without a count, that looks exactly like
+            // a daemon that sent nothing at all.
+            let mut total: usize = 0;
+            let mut reported: usize = 0;
             loop {
                 let chunk = usb.serial_wait_binary();
                 if chunk.is_empty() {
                     continue;
                 }
+                total += chunk.len();
                 acc.extend_from_slice(&chunk);
+                if total >= reported + 8192 {
+                    reported = total;
+                    log::info!("witness: {total} bytes in from the serial so far \
+                                ({} buffered, last read {})", acc.len(), chunk.len());
+                }
                 // Keep what cannot yet be a frame, emit what can.
                 while let Some(frame) = take_frame(&mut acc) {
                     match frame {
