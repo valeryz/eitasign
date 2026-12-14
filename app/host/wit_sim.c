@@ -209,7 +209,11 @@ static void key_be(uint8_t out[32], const u256_t *k) {
 }
 
 /* Try to name `key`. Writes into `c` and returns non-zero on a match. */
-static int attribute_slot(SimChange *c, const AddrSet *set) {
+/* Selectors whose nested mapping has a name worth printing. */
+#define SEL_APPROVE             0x095ea7b3u   /* approve(address,uint256) */
+#define SEL_SET_APPROVAL_FOR_ALL 0xa22cb465u  /* setApprovalForAll(address,bool) */
+
+static int attribute_slot(SimChange *c, const AddrSet *set, uint32_t selector) {
     uint8_t want[32], buf[64], h[32];
     key_be(want, &c->key);
 
@@ -238,7 +242,11 @@ static int attribute_slot(SimChange *c, const AddrSet *set) {
                 memcpy(buf + 32, inner, 32);
                 eita_keccak256(buf, 64, h);
                 if (memcmp(h, want, 32) == 0) {
-                    c->attr = SIM_ATTR_ALLOWANCE;
+                    c->attr = selector == SEL_APPROVE
+                                  ? SIM_ATTR_ALLOWANCE
+                              : selector == SEL_SET_APPROVAL_FOR_ALL
+                                  ? SIM_ATTR_OPERATOR
+                                  : SIM_ATTR_NESTED;
                     memcpy(c->who, set->a[i], 20);
                     memcpy(c->who2, set->a[j], 20);
                     c->slot_index = (uint8_t)k;
@@ -290,7 +298,8 @@ static void slot_visit(const uint64_t *key, const uint64_t *val, void *ctx) {
     note_change(w->out, SIM_CH_STORAGE, w->addr, &k, &before, &after);
 }
 
-static void collect_changes(SimRig *R, SimResult *out, const AddrSet *set) {
+static void collect_changes(SimRig *R, SimResult *out, const AddrSet *set,
+                            uint32_t selector) {
     uint32_t n = R->b.h->n_accounts;
     for (uint32_t i = 0; i < n; i++) {
         const WitAccount *a = &R->b.accounts[i];
@@ -313,7 +322,7 @@ static void collect_changes(SimRig *R, SimResult *out, const AddrSet *set) {
      * whether it is attempted once or once per probe. */
     for (uint32_t i = 0; i < out->n_changes; i++)
         if (out->changes[i].kind == SIM_CH_STORAGE)
-            attribute_slot(&out->changes[i], set);
+            attribute_slot(&out->changes[i], set, selector);
 }
 
 SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
@@ -463,7 +472,13 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
         bytes_from_addr(from_b, &from);
         bytes_from_addr(to_b, &tx.to);
         addrset_from_tx(&set, from_b, to_b, tx.data, (uint32_t)tx.data_len);
-        collect_changes(R, out, &set);
+        /* The selector names the nested mapping. Four bytes of the signed
+         * transaction, absent if the calldata is shorter than that. */
+        uint32_t selector = 0;
+        if (tx.data && tx.data_len >= 4)
+            selector = ((uint32_t)tx.data[0] << 24) | ((uint32_t)tx.data[1] << 16) |
+                       ((uint32_t)tx.data[2] << 8)  |  (uint32_t)tx.data[3];
+        collect_changes(R, out, &set, selector);
     }
 
     out->ret_len = (uint32_t)s->returndata_size;

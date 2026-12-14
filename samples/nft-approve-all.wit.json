@@ -1,0 +1,43 @@
+{
+ "accounts": [
+  {
+   "address": "0x1238536071e1c677a632429e3655c799b22cda52",
+   "balance": 0,
+   "code_len": 24384,
+   "exists": true,
+   "nonce": 1,
+   "proof_nodes": 9,
+   "slots": 1
+  },
+  {
+   "address": "0x401df6a92be71fd51e3246774bf6d113cc808921",
+   "balance": 789905042440592884,
+   "code_len": 0,
+   "exists": true,
+   "nonce": 4,
+   "proof_nodes": 9,
+   "slots": 0
+  },
+  {
+   "address": "0x421df94fe5cb177c666df6402e7de7d368319ec3",
+   "balance": 2938585987093361258,
+   "code_len": 0,
+   "exists": true,
+   "nonce": 5805,
+   "proof_nodes": 9,
+   "slots": 0
+  }
+ ],
+ "block": 12337107,
+ "block_hash": "0x271a738beafed6ec1fac4446ba667588062ae5fcfd5450a643b404b0607684be",
+ "bundle_len": 38866,
+ "chain_id": 11155111,
+ "fork": 21,
+ "fork_source": "Amsterdam",
+ "from_tx": null,
+ "rpc": "https://ethereum-sepolia-rpc.publicnode.com",
+ "rpc_calls": 8,
+ "state_root": "0x68f57db0df82fbad2d785852de35d6ad90b13a10c60545e6da8f79c9ccd6369c",
+ "tx_encoder_checked_against_chain": false,
+ "tx_len": 110
+}

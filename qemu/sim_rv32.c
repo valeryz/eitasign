@@ -123,8 +123,13 @@ int main(void)
             printf(" balanceOf[0x");
             for (int j = 0; j < 20; j++) printf("%02x", c->who[j]);
             printf("] slot %u", c->slot_index);
-        } else if (c->kind == SIM_CH_STORAGE && c->attr == SIM_ATTR_ALLOWANCE) {
-            printf(" allowance[0x");
+        } else if (c->kind == SIM_CH_STORAGE &&
+                   (c->attr == SIM_ATTR_ALLOWANCE ||
+                    c->attr == SIM_ATTR_OPERATOR ||
+                    c->attr == SIM_ATTR_NESTED)) {
+            printf(" %s[0x", c->attr == SIM_ATTR_ALLOWANCE ? "allowance"
+                           : c->attr == SIM_ATTR_OPERATOR  ? "approval-for-all"
+                                                           : "map");
             for (int j = 0; j < 20; j++) printf("%02x", c->who[j]);
             printf("][0x");
             for (int j = 0; j < 20; j++) printf("%02x", c->who2[j]);

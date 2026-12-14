@@ -157,6 +157,8 @@ pub const CH_STORAGE: u8 = 1;
 pub const ATTR_NONE: u8 = 0;
 pub const ATTR_BALANCE: u8 = 1;
 pub const ATTR_ALLOWANCE: u8 = 2;
+pub const ATTR_OPERATOR: u8 = 3;
+pub const ATTR_NESTED: u8 = 4;
 pub const MAX_CHANGES: usize = 8;
 
 /// Mirrors `SimResult` in app/host/wit_sim.h. Field order and types must

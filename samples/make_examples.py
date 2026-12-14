@@ -32,6 +32,11 @@ WETH = "0xfFf9976782d46CC05630D1f6eBAb18b2324d6B14"
 USDC = "0x1c7D4B196Cb0C7B01d743Fbc6116a902379C7238"
 SAFE = "0xabE58ac25a6eb95e30cbBBD4c650ae974A1a8a91"
 SOMEONE = "0xc4c5a64b8dcd62360aa5a44ab411793f175cc815"
+# A real ERC-721: supportsInterface(0x80ac58cd) returns 1 and name() reads
+# "Uniswap V3 Positions NFT-V1". Chosen because setApprovalForAll succeeds on
+# it whether or not this account holds a position, so the example reproduces
+# for anyone.
+NFT = "0x1238536071E1c677A632429e3655c799b22cDA52"
 
 
 def word(x):
@@ -61,6 +66,12 @@ EXAMPLES = [
      "send 100 USDC this account does not have",
      USDC, "0", "0xa9059cbb" + word(SOMEONE) + word(100 * 10 ** 6), 120000,
      "REVERTS -- the fee is charged and nothing moves"),
+
+    ("nft-approve-all",
+     "give an operator control of every NFT in this collection",
+     NFT, "0", "0xa22cb465" + word(SOMEONE) + word(1), None,
+     "one storage slot: _operatorApprovals[us][operator], 0 -> 1 -- the"
+     " approval a drainer asks for, and the one a blind signer cannot show"),
 
     # setApprovalForAll is an NFT method. Sent to a token that is not an NFT it
     # reverts -- which is exactly the mistake a user makes when they paste the

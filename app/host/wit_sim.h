@@ -72,10 +72,20 @@ typedef enum {
  * `SIM_ATTR_NONE` is the ordinary case and the screen shows raw hex for it.
  * A device that invented an interpretation it could not derive would be doing
  * the thing this whole project exists not to do. */
+/* The nested cases are told apart by the SELECTOR of the transaction being
+ * signed -- four bytes the user is signing anyway, not a guess about what the
+ * contract is. The slot match itself is still derived: keccak is recomputed
+ * until it reproduces the key. What the selector decides is only the WORD on
+ * the screen, and getting that word wrong matters: an ERC-721
+ * setApprovalForAll has the same storage shape as an ERC-20 allowance, and
+ * calling it "allowance" would show a user handing over every token in a
+ * collection as though it were a spending limit. */
 typedef enum {
     SIM_ATTR_NONE      = 0,
     SIM_ATTR_BALANCE   = 1,   /* mapping(address=>uint) at slot_index: who */
-    SIM_ATTR_ALLOWANCE = 2,   /* mapping(address=>mapping(address=>uint)): who -> who2 */
+    SIM_ATTR_ALLOWANCE = 2,   /* nested, under approve(address,uint256) */
+    SIM_ATTR_OPERATOR  = 3,   /* nested, under setApprovalForAll(address,bool) */
+    SIM_ATTR_NESTED    = 4,   /* nested, under anything else: shape only */
 } SimAttr;
 
 typedef struct {

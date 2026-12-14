@@ -646,6 +646,20 @@ fn render_changes(sim: &crate::sim::SimResult, me: &[u8; 20]) -> Vec<(String, St
                 out.push((format!("{} allow {}", owner, short_addr(&c.who2)),
                           format!("{}{} units", sign, group_u256(mag))));
             }
+            // setApprovalForAll. The figure is a flag, not an amount, and
+            // "+1 units" would be a worse description of handing someone every
+            // token in a collection than no description at all.
+            crate::sim::ATTR_OPERATOR => {
+                let owner = if &c.who == me { String::from("you") }
+                            else { short_addr(&c.who) };
+                out.push((format!("{} allow ALL to {}", owner, short_addr(&c.who2)),
+                          String::from(if c.after.is_zero() { "OFF" } else { "ON" })));
+            }
+            crate::sim::ATTR_NESTED => {
+                out.push((format!("{} [{}][{}]", short_addr(&c.account),
+                                  short_addr(&c.who), short_addr(&c.who2)),
+                          format!("{} \u{2192} {}", short_word(c.before), short_word(c.after))));
+            }
             _ => {
                 out.push((format!("{} @{}", short_addr(&c.account), short_word(c.key)),
                           format!("{} \u{2192} {}", short_word(c.before), short_word(c.after))));
