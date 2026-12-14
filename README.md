@@ -1,8 +1,18 @@
 # EitaSign — an Ethereum clear-signing wallet on RISC-V
 
 A hardware wallet that does not ask you to trust a decoded summary of a transaction: it
-**executes** the transaction on-device against a supplied witness and shows you the effect
-it actually has on chain state, then signs.
+**executes** the transaction against a supplied witness and shows you the effect it
+actually has on chain state, then signs.
+
+Where that stands today, exactly: the EVM runs on the chip (the engine self-test executes
+real bytecode there on every boot), a 626-byte transaction is decoded and displayed on the
+device, and the full simulation — proofs verified, code executed, answer matching
+`eth_call` byte for byte — runs in the firmware's own C, but **on a laptop rather than on
+the board**. Carrying a witness to the device works; executing it there still crashes the
+application, and [`docs/trusted-surface.md`](docs/trusted-surface.md) says what has been
+ruled out and what is suspected. Until that is fixed, a contract call on the device shows
+its decoded fields and says the effect is unexamined, which is what a wallet should say
+when it does not know.
 
 The engine is [eita-evm](https://github.com/valeryz/eita-evm) — an EVM specified in Lean 4
 with native handlers emitted from the spec — pinned here as a submodule.
