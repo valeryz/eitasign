@@ -137,6 +137,14 @@ struct Ctx {
     /// Past the limit the device shows what it can prove from the bytes
     /// alone, which is the behaviour it had before any of this existed.
     asked_about: Option<([u8; 32], u32)>,
+
+    /// The serial side-channel to a witness daemon, if one is listening.
+    ///
+    /// This is what lets MetaMask and Safe show a real effect: they hold the
+    /// HID interface and do not speak the witness protocol, so the device
+    /// fetches the witness itself over a pipe they are not using. See
+    /// `witness_link`.
+    wit_serial: Option<crate::witness_link::WitnessLink>,
     /// A second connection to the USB server, for answering the host's
     /// heartbeat from inside a confirmation. The serving loop keeps its own;
     /// sharing one would mean borrowing `Ctx` across `ethapp_handle`, which
@@ -752,12 +760,90 @@ extern "C" fn hook_witness_announce(ctx: *mut c_void) {
 /// Deliberately asks nothing of the user and changes no state the user can
 /// see. It is a routing decision made before consent is sought, not a part of
 /// consent.
+/// How long to wait for a daemon on the serial side-channel.
+///
+/// Measured, not guessed: building a bundle from a public RPC took 1.6 s and
+/// pushing 37 KB took 2.1 s, so four seconds covers the observed case with
+/// room, and a daemon that is not there costs the first signature of a
+/// session a two-second pause and nothing after that.
+const WITNESS_SERIAL_MS: u32 = 4000;
+
+
+/// Ask the serial daemon for a witness and wait for it, ANSWERING THE HOST
+/// throughout.
+///
+/// The signing host's APDU is in flight while this runs, and its session
+/// refresher writes the device off after 800 ms of silence -- the same
+/// deafness that cost this project a day when the panel refresh blocked this
+/// thread. So the wait is spent in `pump`, exactly as a button wait is.
+///
+/// Returns true when `c.witness` now holds a bundle for these bytes.
+fn fetch_witness_over_serial(c: &mut Ctx, tx: &[u8]) -> bool {
+    let link = match c.wit_serial.take() {
+        Some(l) => l,
+        None => return false,
+    };
+    // Anything already queued answers an older question. Mistaking a stale
+    // reply for this one is how the device came to hold a confirmation for a
+    // transaction nobody had asked about.
+    link.drain();
+    link.request(&c.usb, tx);
+    log::info!("ledger: asked the serial daemon for a witness for {} bytes", tx.len());
+
+    let mut waited: u32 = 0;
+    let mut got: Option<Vec<u8>> = None;
+    while waited < WITNESS_SERIAL_MS {
+        if let Some(b) = link.poll() {
+            got = Some(b);
+            break;
+        }
+        // 20 ms of listening for the host's heartbeat, which is also the wait.
+        c.pump();
+        waited += 20;
+    }
+
+    match got {
+        Some(b) => {
+            log::info!("ledger: the serial daemon sent a {} byte witness in {} ms",
+                       b.len(), waited);
+            c.witness = b;
+            c.wit_serial = Some(link);
+            true
+        }
+        None => {
+            // Give up on the channel for the rest of the session rather than
+            // pay this wait before every signature. A daemon started later
+            // needs the app restarted -- which is the right trade: the common
+            // case is that nobody is listening, and making every MetaMask
+            // signature four seconds slower to accommodate a daemon that
+            // might appear would be a worse device.
+            log::info!("ledger: nothing on the serial side-channel after {waited} ms;                         not asking again this session");
+            false
+        }
+    }
+}
+
 extern "C" fn hook_witness_wanted(ctx: *mut c_void, raw: *const u8, len: usize) -> i32 {
     let c = unsafe { &mut *(ctx as *mut Ctx) };
-    if !c.host_serves_witnesses || !c.witness.is_empty() {
+    if !c.witness.is_empty() {
         return 0;
     }
     let bytes = unsafe { core::slice::from_raw_parts(raw, len) };
+
+    // A host that announced can serve witnesses itself, and asking it is one
+    // round trip rather than a wait on a channel that may have nobody on it.
+    // The serial side-channel is for the hosts that cannot be asked at all.
+    if !c.host_serves_witnesses {
+        // Fetching here rather than refusing the APDU is what keeps MetaMask
+        // and Safe unchanged: they get a signature to the request they made,
+        // with the transaction fully described on the device's screen, and
+        // never meet a status word they would have to understand. It is the
+        // only path by which those two can produce an effect screen, because
+        // they hold the HID interface and will never speak the witness
+        // protocol on our say-so.
+        fetch_witness_over_serial(c, bytes);
+        return 0;
+    }
     let mut h = [0u8; 32];
     unsafe { eita_keccak256(bytes.as_ptr(), bytes.len(), h.as_mut_ptr()) };
 
@@ -1033,6 +1119,7 @@ pub fn serve(seed: wallet::Seed, panel: PanelLink,
         verdict: None,
         host_serves_witnesses: false,
         asked_about: None,
+        wit_serial: Some(crate::witness_link::WitnessLink::spawn()),
         usb: usb_bao1x::UsbHid::new(),
         ping_reasm,
         ping_out: vec![0u8; 64],

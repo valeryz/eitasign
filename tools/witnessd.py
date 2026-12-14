@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """witnessd — the witness server, running continuously beside the device.
 
-The device cannot call anything. USB HID is polled by the host and the Ledger
+Two channels, because one of them cannot reach the hosts that matter.
+
+**Over HID** (`serve`, `sign`). USB HID is polled by the host and the Ledger
 transport is strictly request/response, so there is no frame a device may send
 unbidden. The callback is therefore a REFUSAL the host knows how to answer:
 
@@ -17,6 +19,24 @@ The device only asks a host that opened with 0xf0/ANNOUNCE, so a stock Ledger
 host -- MetaMask, the Safe UI -- never meets the new status and keeps the
 behaviour it had: the device shows what it can prove from the bytes alone and
 says on screen that nothing was simulated.
+
+**Over serial** (`listen`). The HID paths above own the device: nothing else
+can sign while they hold it, which makes them useless to MetaMask or Safe --
+those hold the HID interface in a browser, and will never speak the witness
+protocol on our say-so. So the device asks on a pipe no signing host uses: its
+USB CDC serial.
+
+    device -> us     "EWQ1" + the exact transaction bytes
+    us               build a witness for exactly those bytes
+    us -> device     "EWR1" + the bundle
+    device           verifies, executes, SHOWS THE EFFECT, signs for the browser
+
+`listen` touches no HID at all. The browser signs as usual and never learns any
+of this happened; the only difference it can observe is that the device took a
+couple of seconds longer and described the transaction completely.
+
+    python3 -I tools/witnessd.py listen            # park on serial, no HID
+    python3 -I tools/witnessd.py listen --from 0x…  # if HID is already held
 
 Why a daemon rather than a flag on a one-shot tool: building a bundle takes
 nine RPC round trips, and a confirmation the user is standing in front of
@@ -250,6 +270,161 @@ def serve(dev, producer, host="127.0.0.1", port=8732):
         log("stopping")
 
 
+
+# ---------------------------------------------------------------------------
+# The serial side-channel.
+#
+# `serve` and `sign` drive the device themselves over HID, which means they own
+# it: nothing else can sign while they hold it. That is fine for a test and
+# useless for MetaMask or Safe, which hold the HID interface in a browser and
+# do not speak the witness protocol at all.
+#
+# `listen` holds no HID. It parks on the device's USB CDC serial -- a pipe no
+# signing host uses -- and answers the device's own requests. The browser signs
+# as usual; the device fetches its witness out of band and shows a real effect.
+# That is what "the dabao calls back to the daemon" means in practice.
+
+MAGIC_REQ = b"EWQ1"      # device -> us: here is a transaction, send a witness
+MAGIC_RSP = b"EWR1"      # us -> device: here is the witness
+
+
+def serial_candidates():
+    """CDC ports that might be the device, newest first.
+
+    The bootloader presents one too, and it is not the app's: there is no way
+    to tell them apart from the name, so try them and let a request frame
+    settle it.
+    """
+    import glob
+    paths = sorted(glob.glob("/dev/cu.usbmodem*") + glob.glob("/dev/ttyACM*"))
+    return paths
+
+
+def open_serial(path):
+    """Open a CDC port raw, with no pyserial.
+
+    termios directly, because the one thing this must not do is depend on a
+    package a reviewer then has to trust: a wallet tool that pulls in
+    dependencies to read a pipe is a worse tool.
+    """
+    import termios
+    fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    a = termios.tcgetattr(fd)
+    a[0] = 0                       # iflag: no translation, no flow control
+    a[1] = 0                       # oflag
+    a[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+    a[3] = 0                       # lflag: raw, no echo, no canon
+    a[6][termios.VMIN] = 0
+    a[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, a)
+    return fd
+
+
+def take_request(acc):
+    """One complete request frame off the front of `acc`, or None.
+
+    Mirrors `take_frame` in app/src/witness_link.rs: resynchronise on the
+    magic, so a terminal that was attached earlier costs a few discarded
+    bytes rather than a wedged channel.
+    """
+    while True:
+        if len(acc) < 8:
+            return None
+        if acc[:4] != MAGIC_REQ:
+            nxt = acc.find(MAGIC_REQ, 1)
+            if nxt < 0:
+                del acc[:max(0, len(acc) - 3)]
+                return None
+            del acc[:nxt]
+            continue
+        n = int.from_bytes(acc[4:8], "big")
+        if n > 256 * 1024:
+            del acc[:4]
+            continue
+        if len(acc) < 8 + n:
+            return None
+        body = bytes(acc[8:8 + n])
+        del acc[:8 + n]
+        return body
+
+
+def send_bundle(fd, bundle):
+    """Write a response frame, then padding.
+
+    The padding is not decoration. The USB service hands a parked listener
+    whatever has queued only when the NEXT serial interrupt arrives, so the
+    tail of a transfer waits for something behind it; `serial_flush()` would
+    force it and panics the service instead (it copies into a zero-length Vec).
+    The zeroes push the real tail through and the device's resynchroniser
+    discards them.
+    """
+    frame = MAGIC_RSP + len(bundle).to_bytes(4, "big") + bundle
+    sent = 0
+    while sent < len(frame):
+        try:
+            sent += os.write(fd, frame[sent:sent + 1024])
+        except BlockingIOError:
+            time.sleep(0.002)
+    for _ in range(4):
+        time.sleep(0.01)
+        try:
+            os.write(fd, b"\x00" * 64)
+        except BlockingIOError:
+            pass
+
+
+def listen(producer, sender, path=None):
+    """Answer the device's witness requests over serial, forever."""
+    paths = [path] if path else serial_candidates()
+    if not paths:
+        print("[witnessd] no CDC serial port found; is the device plugged in?")
+        return 1
+    fds = []
+    for pth in paths:
+        try:
+            fds.append((pth, open_serial(pth)))
+            log("listening on %s" % pth)
+        except OSError as e:
+            log("cannot open %s: %s" % (pth, e))
+    if not fds:
+        return 1
+    log("waiting for the device to ask. The browser can hold the HID interface;")
+    log("this side never touches it.")
+    accs = {pth: bytearray() for pth, _ in fds}
+    try:
+        while True:
+            quiet = True
+            for pth, fd in fds:
+                try:
+                    data = os.read(fd, 4096)
+                except (BlockingIOError, OSError):
+                    data = b""
+                if not data:
+                    continue
+                quiet = False
+                accs[pth].extend(data)
+                while True:
+                    tx = take_request(accs[pth])
+                    if tx is None:
+                        break
+                    log("%s: asked for a witness for %d bytes" % (pth, len(tx)))
+                    try:
+                        bundle = producer.build(tx.hex(), sender)
+                    except Exception as e:
+                        log("could not build one: %s" % e)
+                        continue
+                    log("sending %d bytes" % len(bundle))
+                    send_bundle(fd, bundle)
+            if quiet:
+                time.sleep(0.01)
+    except KeyboardInterrupt:
+        log("stopping")
+    finally:
+        for _, fd in fds:
+            os.close(fd)
+    return 0
+
+
 def main(argv):
     if len(argv) < 2 or argv[1] in ("-h", "--help"):
         print(__doc__)
@@ -274,6 +449,33 @@ def main(argv):
     except Unreachable as e:
         print("[witnessd] %s" % e)
         return 1
+
+    # `listen` holds no HID: that is the whole point of it.
+    if cmd == "listen":
+        sender = None
+        if "--from" in rest:
+            i = rest.index("--from")
+            if i + 1 >= len(rest):
+                print("--from needs an address")
+                return 2
+            sender = rest[i + 1]
+            del rest[i:i + 2]
+        if sender is None:
+            # Ask the device, then LET GO of the HID interface before parking
+            # on serial: holding it is the thing `listen` exists not to do.
+            try:
+                d = hidtalk.Device()
+                try:
+                    sender = hidtalk.cmd_address(d, DEFAULT_PATH, quiet=True)
+                finally:
+                    d.close()
+                log("signing as %s (asked the device, then released HID)" % sender)
+            except Exception as e:
+                print("[witnessd] could not ask the device for its address (%s)." % e)
+                print("           If a browser already holds it, pass --from 0x...")
+                return 2
+        path = rest[0] if rest else None
+        return listen(producer, sender, path)
 
     dev = hidtalk.Device()
     try:

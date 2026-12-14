@@ -65,7 +65,45 @@ That chain — a human-readable call, an independently derived selector, the
 bytes, the device's screen — is the whole claim in four steps, and every link
 is checkable on camera.
 
-## Why MetaMask and Safe do not show the effect
+## MetaMask and Safe, with a real effect screen
+
+They hold the HID interface in a browser and do not speak the witness
+protocol, so they cannot be asked for a witness. The device therefore asks
+somebody else, on a pipe no signing host uses — its USB CDC serial.
+
+```sh
+python3 -I tools/witnessd.py listen     # parks on serial, touches no HID
+```
+
+Then sign from MetaMask or Safe as usual. The device, finding it has no
+witness and no witness-serving host, writes the transaction bytes on the
+serial; the daemon builds a bundle for exactly those bytes and streams it
+back; the device verifies the proofs, executes, shows the effect, and returns
+the signature the browser asked for. The browser never learns any of this
+happened — the only difference it can observe is that the signature took a
+couple of seconds longer.
+
+`listen` asks the device for its address once at startup and then **releases
+the HID interface**, which is the thing it exists not to hold. If a browser
+already has it, pass `--from 0x…`.
+
+Three things worth knowing:
+
+* If no daemon is listening, the first signature of a session pays a
+  four-second wait and then gives up on the channel until the app restarts.
+  Making every signature slower to accommodate a daemon that might appear
+  would be a worse device.
+* A host that announced (`witnessd serve`, `witnessd sign`) is asked over HID
+  instead — one round trip beats a wait on a channel that may have nobody on
+  it. Serial is the fallback for hosts that cannot be asked at all.
+* The daemon writes padding after each frame. That is not decoration: the USB
+  service hands a parked listener what has queued only when the *next* serial
+  interrupt arrives, and `serial_flush()`, which exists to force it, panics
+  the service instead — its handler copies into a zero-length `Vec` with
+  `copy_from_slice` while the interrupt path beside it correctly uses
+  `extend_from_slice`. An upstream bug, worked around rather than relied on.
+
+## Why this needed a second channel at all
 
 They sign fine. The device decodes the transaction and shows chain, nonce, gas,
 recipient and value, exactly as before. What they cannot do is produce the
@@ -80,16 +118,9 @@ recipient and value, exactly as before. What they cannot do is produce the
 3. Only one process can hold the device's HID interface. During a MetaMask
    signature the browser holds it, so a daemon cannot answer on its behalf.
 
-So "hook up MetaMask" means writing the witness half into a wallet host, which
-is a host-side integration this project has not done. `tools/witnessd.py` is
-that host, in the smallest form that demonstrates the protocol.
-
-One thing that *does* work if you want a browser in the shot: pre-stage the
-witness (`hidtalk.py witness <bundle>`), then let the browser sign those same
-bytes. The device already has a witness whose transaction matches, so it
-simulates without asking anyone. Fragile on camera — the host must reproduce
-the bundle's nonce, gas and fees exactly — but it is not a trick: it is the
-same check, just satisfied earlier.
+Hence `listen`: the device asks on a channel the browser is not using. The
+signing host stays exactly as it was, which is the only version of this that
+can work with a wallet nobody is going to modify for us.
 
 ## If the board goes quiet
 

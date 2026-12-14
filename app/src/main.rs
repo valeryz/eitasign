@@ -15,6 +15,7 @@ mod ledger_link;
 mod panel;
 mod sim;
 mod wallet;
+mod witness_link;
 
 use core::ffi::c_char;
 use std::alloc::{alloc, dealloc, Layout};
