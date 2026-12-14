@@ -15,6 +15,7 @@ blind signer cannot give you at all.
 
     python3 -I samples/make_examples.py            # all of them
     python3 -I samples/make_examples.py weth       # just one
+    python3 -I samples/make_examples.py --recipes  # the cast commands, checked
 """
 
 import os
@@ -51,27 +52,32 @@ def word(x):
 # building a bundle around it. So the failing examples say what gas they carry,
 # which is what a wallet UI would have put there anyway.
 EXAMPLES = [
-    # name, description, to, value, calldata, gas, what the screen should show
+    # name, description, to, value, calldata, gas, what the screen should
+    # show, the call in `cast` form, its arguments
     ("weth-deposit",
      "wrap 0.005 ETH into WETH -- a DeFi deposit",
      WETH, "0.005eth", "0xd0e30db0", None,
-     "ETH leaves the account and a WETH balance slot appears"),
+     "ETH leaves the account and a WETH balance slot appears",
+     "deposit()", []),
 
     ("erc20-approve",
      "approve 100 USDC to a spender -- what every DeFi UI asks for first",
      USDC, "0", "0x095ea7b3" + word(SOMEONE) + word(100 * 10 ** 6), None,
-     "one storage slot: the allowance, 0 -> 100000000"),
+     "one storage slot: the allowance, 0 -> 100000000",
+     "approve(address,uint256)", [SOMEONE, "100000000"]),
 
     ("erc20-transfer-that-fails",
      "send 100 USDC this account does not have",
      USDC, "0", "0xa9059cbb" + word(SOMEONE) + word(100 * 10 ** 6), 120000,
-     "REVERTS -- the fee is charged and nothing moves"),
+     "REVERTS -- the fee is charged and nothing moves",
+     "transfer(address,uint256)", [SOMEONE, "100000000"]),
 
     ("nft-approve-all",
      "give an operator control of every NFT in this collection",
      NFT, "0", "0xa22cb465" + word(SOMEONE) + word(1), None,
      "one storage slot: _operatorApprovals[us][operator], 0 -> 1 -- the"
-     " approval a drainer asks for, and the one a blind signer cannot show"),
+     " approval a drainer asks for, and the one a blind signer cannot show",
+     "setApprovalForAll(address,bool)", [SOMEONE, "true"]),
 
     # setApprovalForAll is an NFT method. Sent to a token that is not an NFT it
     # reverts -- which is exactly the mistake a user makes when they paste the
@@ -79,21 +85,24 @@ EXAMPLES = [
     ("wrong-contract",
      "an NFT approve-all sent to a token that is not an NFT",
      USDC, "0", "0xa22cb465" + word(SOMEONE) + word(1), 120000,
-     "REVERTS -- the address is wrong and the device says so before you pay"),
+     "REVERTS -- the address is wrong and the device says so before you pay",
+     "setApprovalForAll(address,bool)", [SOMEONE, "true"]),
 
     ("safe-getthreshold",
      "read a Safe's signing threshold -- a call that changes nothing",
      SAFE, "0", "0xe75235b8", None,
-     "no changes, and the returned value"),
+     "no changes, and the returned value",
+     "getThreshold()", []),
 
     ("eth-to-safe",
      "send 0.01 ETH to a Safe -- a transfer that runs code",
      SAFE, "0.01eth", "0x", None,
-     "two balances move"),
+     "two balances move",
+     None, []),
 ]
 
 
-def build(name, desc, to, value, data, gas, expect):
+def build(name, desc, to, value, data, gas, expect, sig, args):
     out = os.path.join(HERE, name + ".wit")
     argv = [sys.executable, "-I", os.path.join(ROOT, "host", "make_witness.py"),
             "--rpc", RPC, "--from", ME, "--to", to, "--value", value,
@@ -115,13 +124,58 @@ def build(name, desc, to, value, data, gas, expect):
     return True
 
 
+def recipes():
+    """Print each example as the `cast` commands that produce it, and CHECK
+    that cast agrees with the calldata the bundle was actually built from.
+
+    A recipe nobody runs drifts from the thing it describes. This one is run:
+    the selector and every argument are re-derived by an independent tool and
+    compared byte for byte, so a mismatch is an error rather than a
+    documentation bug discovered on camera.
+    """
+    cast = os.path.expanduser("~/.foundry/bin/cast")
+    if not os.path.exists(cast):
+        cast = "cast"
+    bad = 0
+    for name, desc, to, value, data, gas, expect, sig, args in EXAMPLES:
+        print("### %s -- %s" % (name, desc))
+        print("    contract: https://sepolia.etherscan.io/address/%s#writeContract"
+              % to)
+        if sig is None:
+            print("    (no calldata: a plain value transfer)")
+        else:
+            cmd = [cast, "calldata", sig] + list(args)
+            try:
+                got = subprocess.run(cmd, capture_output=True, text=True,
+                                     check=True).stdout.strip()
+            except Exception as e:
+                print("    cast failed: %s" % e)
+                bad += 1
+                continue
+            shown = " ".join(["cast calldata", "'%s'" % sig] + list(args))
+            print("    $ %s" % shown)
+            print("    %s" % got)
+            if got.lower() != data.lower():
+                print("    MISMATCH -- the bundle was built from %s" % data)
+                bad += 1
+        print("    $ python3 -I tools/hidtalk.py simulate samples/%s.wit" % name)
+        print("    screen: %s" % expect)
+        print()
+    print("---")
+    print("%d recipe(s) disagree with the calldata in the bundles" % bad
+          if bad else "every recipe reproduces its bundle's calldata exactly")
+    return 1 if bad else 0
+
+
 def main(argv):
+    if len(argv) > 1 and argv[1] == "--recipes":
+        return recipes()
     want = argv[1:] or None
     ok = failed = 0
-    for name, desc, to, value, data, gas, expect in EXAMPLES:
+    for name, desc, to, value, data, gas, expect, sig, args in EXAMPLES:
         if want and not any(w in name for w in want):
             continue
-        if build(name, desc, to, value, data, gas, expect):
+        if build(name, desc, to, value, data, gas, expect, sig, args):
             ok += 1
         else:
             failed += 1
