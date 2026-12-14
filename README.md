@@ -44,6 +44,25 @@ The signing core is checked the same way, against vectors somebody else computed
 cd ../wallet && make test      # sha512, bip32, signing, tx decode, eip-712, safe-tx
 ```
 
+### On chain
+
+The wallet's key exists only on the board: the root secret is wrapped by hardware-held key
+material and recomputed every boot, so no other machine can derive this account. Its
+Sepolia history is therefore a record of what the device itself signed —
+
+| nonce | what | tx |
+|---|---|---|
+| 0-2 | plain transfers | [`0x9aa3c5fb…`](https://sepolia.etherscan.io/tx/0x9aa3c5fbc94d1b2aac14c910443a762281543bae557f534a878b75870359bfff) |
+| 3 | `createProxyWithNonce` — deployed [a Safe](https://sepolia.etherscan.io/address/0xabE58ac25a6eb95e30cbBBD4c650ae974A1a8a91) | [`0x16fd2806…`](https://sepolia.etherscan.io/tx/0x16fd2806d0781b06e8d41c50dda3ffd9d06ffde07d2306e81e9711393d40fc90) |
+
+Being able to *sign* was never the hard part, and that Safe deployment was signed before
+the device could read a transaction that size — a 32-bit bug in RLP long-form lengths meant
+every payload over 55 bytes decoded as garbage on the chip while decoding fine on the
+laptop, so the screen fell back to a hash. That is fixed; a 626-byte transaction of exactly
+that shape now decodes on the device and shows its fields. The keystore is still in
+developer mode, so **this account must not hold value** — see
+[`docs/trusted-surface.md`](docs/trusted-surface.md).
+
 
 ## What lives where
 
