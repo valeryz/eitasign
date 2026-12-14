@@ -117,6 +117,63 @@ fn an_erc20_transfer_does_not_headline_zero_eth() {
                "the headline must be the token leaving, not the value field");
 }
 
+/// The bug from the bench, as a test: a blanket NFT approval moves no ether,
+/// so headlining its value field put "Send 0 ETH" in the biggest type on the
+/// screen over `setApprovalForAll(operator, true)`.
+#[test]
+fn an_approval_is_not_headlined_as_sending_ether() {
+    let tx = TxSummary {
+        from: "0x401df6a92be71fd51e3246774bf6d113cc808921",
+        to: Some("0x1238536071e1c677a632429e3655c799b22cda52"),
+        to_label: None,
+        value: "0 ETH",
+        network: "Sepolia TESTNET (11155111)",
+        max_fee: "0.00000029 ETH",
+        call: Some("0xa22cb465 (68 bytes)"),
+        effect: Effect::Simulated {
+            changes: &[Change { subject: "you allow ALL to 0xc4c5..c815", delta: "ON" }],
+            gas_used: "24,802",
+        },
+    };
+    let (label, value, unit) = crate::headline(&tx);
+    assert_ne!(label, "Send", "an approval is not a send");
+    assert_eq!((label, value, unit), ("Call", "0xa22cb465", ""));
+}
+
+/// The same for a call nothing was executed for: no effect to headline and
+/// still no ether moving, so still not a send.
+#[test]
+fn an_unsimulated_call_is_not_headlined_as_sending_ether() {
+    let tx = TxSummary {
+        from: "0x401df6a92be71fd51e3246774bf6d113cc808921",
+        to: Some("0x1238536071e1c677a632429e3655c799b22cda52"),
+        to_label: None,
+        value: "0 ETH",
+        network: "Sepolia TESTNET (11155111)",
+        max_fee: "0.00000029 ETH",
+        call: Some("0xa22cb465 (68 bytes)"),
+        effect: Effect::Unsimulated { why: "no witness reached the device" },
+    };
+    assert_eq!(crate::headline(&tx), ("Call", "0xa22cb465", ""));
+}
+
+/// A call that DOES send ether still headlines the ether: the rule is about
+/// what is true, not about the presence of calldata.
+#[test]
+fn a_call_that_sends_ether_still_headlines_it() {
+    let tx = TxSummary {
+        from: "0x401df6a92be71fd51e3246774bf6d113cc808921",
+        to: Some("0xb4fbf271143f4fbf7b91a5ded31805e42b2208d6"),
+        to_label: None,
+        value: "1.5 ETH",
+        network: "Sepolia TESTNET (11155111)",
+        max_fee: "0.00000029 ETH",
+        call: Some("0xd0e30db0 (4 bytes)"),
+        effect: Effect::Unsimulated { why: "no witness reached the device" },
+    };
+    assert_eq!(crate::headline(&tx), ("Send", "1.5 ETH", ""));
+}
+
 /// A plain ETH transfer still headlines the value, and does not mistake the
 /// single outgoing ETH change for a fee.
 #[test]

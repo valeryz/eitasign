@@ -174,7 +174,7 @@ where
 /// Derived here rather than passed in, so no caller can choose a flattering
 /// headline for a transaction that does something else.
 pub fn headline<'a>(tx: &'a TxSummary<'a>) -> (&'a str, &'a str, &'a str) {
-    headline_from(&tx.effect, tx.value, "You send", "Send")
+    headline_from(&tx.effect, tx.value, tx.call, "You send", "Send")
 }
 
 /// The headline for any screen with an effect and a declared value.
@@ -188,6 +188,7 @@ pub fn headline<'a>(tx: &'a TxSummary<'a>) -> (&'a str, &'a str, &'a str) {
 /// the host declared. They differ on purpose: "You send 250 USDC" is a
 /// statement about the outcome, "Send 0 ETH" about the request.
 pub fn headline_from<'a>(effect: &'a Effect<'a>, value: &'a str,
+                         call: Option<&'a str>,
                          verb_effect: &'a str, verb_declared: &'a str)
     -> (&'a str, &'a str, &'a str) {
     if let Effect::Simulated { changes, .. } = effect {
@@ -215,8 +216,34 @@ pub fn headline_from<'a>(effect: &'a Effect<'a>, value: &'a str,
             }
         }
     }
+    // The declared value is the headline only when the transaction IS a
+    // value transfer. A `setApprovalForAll` carries no ether, so headlining
+    // its value field put "Send 0 ETH" in the largest type on the screen
+    // over a blanket NFT approval -- true about the ether and wrong about
+    // the transaction, which is the same failure the effect panel was just
+    // fixed for. A call with no value is a CALL, and says so.
+    if let Some(c) = call {
+        if is_zero_amount(value) {
+            return ("Call", selector_of(c), "");
+        }
+    }
     // The fallback already carries its unit: "1.5 ETH".
     (verb_declared, value, "")
+}
+
+/// Is this pre-formatted amount zero? "0 ETH", "0.000000 ETH", "0".
+///
+/// Conservative: anything it cannot read as zero counts as non-zero, so an
+/// unfamiliar format keeps the value headline rather than losing it.
+fn is_zero_amount(value: &str) -> bool {
+    let n = value.split(' ').next().unwrap_or("");
+    !n.is_empty() && n.chars().all(|c| c == '0' || c == '.')
+}
+
+/// The selector out of "0xa22cb465 (68 bytes)" -- the byte count is already
+/// its own row, and a headline is for the one thing that fits.
+fn selector_of(call: &str) -> &str {
+    call.split(' ').next().unwrap_or(call)
 }
 
 /// Which warnings a summary earns. Derived from the content rather than passed
@@ -596,7 +623,8 @@ where
     y += 4;
 
     let (hl_label, hl_value, hl_unit) =
-        headline_from(&tx.effect, tx.value, "The Safe sends", "The Safe sends");
+        headline_from(&tx.effect, tx.value, tx.call, "The Safe sends",
+                      "The Safe sends");
     let after = field(d, y, hl_label, hl_value)?;
     if !hl_unit.is_empty() {
         let x = MARGIN + (hl_value.len() as i32 + 1) * 9;
