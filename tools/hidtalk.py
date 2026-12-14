@@ -331,8 +331,19 @@ def push_witness(dev, bundle):
     for i, off in enumerate(offs):
         chunk = body[off:off + 255]
         p1 = 0x00 if off == 0 else 0x80
-        sw, _ = dev.exchange(bytes([0xE0, 0xF0, p1, 0x00, len(chunk)]) + chunk,
-                             timeout_ms=5000)
+        try:
+            sw, _ = dev.exchange(bytes([0xE0, 0xF0, p1, 0x00, len(chunk)]) + chunk,
+                                 timeout_ms=5000)
+        except TimeoutError:
+            # WHICH chunk stopped answering is the whole diagnosis. Dying on
+            # the first says the command is not reaching the hook at all;
+            # dying partway says the device got that far and then stopped,
+            # and the byte count says how much it had taken.
+            print("  chunk %d/%d (p1=%02x, %d bytes) NO REPLY" %
+                  (i + 1, len(offs), p1, len(chunk)))
+            print("  the device had accepted %d of %d bytes before it went quiet"
+                  % (off, len(body)))
+            return False
         if sw != 0x9000:
             print("  chunk %d/%d refused: %04x" % (i + 1, len(offs), sw))
             return False
