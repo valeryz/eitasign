@@ -132,6 +132,15 @@ static int s_witness_chunk(void *ctx, int first, const uint8_t *data, size_t len
 
 /* Answers with a recognisable body so the test can tell a real answer from a
    zeroed buffer. */
+static int s_build_marker(void *ctx, uint8_t *out, size_t cap, size_t *out_len) {
+    (void)ctx;
+    static const char m[] = "deadbeef1234";
+    if (sizeof m - 1 > cap) return -1;
+    memcpy(out, m, sizeof m - 1);
+    *out_len = sizeof m - 1;
+    return 0;
+}
+
 static int s_witness_verdict(void *ctx, uint8_t page, uint8_t *out, size_t cap,
                              size_t *len) {
     struct Stub *st = ctx;
@@ -607,15 +616,31 @@ int main(void) {
         CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
         CHECK(sw_of(out, olen) == SW_INS_UNSUPPORTED,
               "and so does the verdict, got 0x%04x", sw_of(out, olen));
+        n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_BUILD, NULL, 0);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_INS_UNSUPPORTED,
+              "and so does the build query, got 0x%04x", sw_of(out, olen));
         printf("  ok   0xf0 is unsupported, not undefined, without its hooks\n");
     }
     {
         hooks_init(&h, &st);
         h.witness_chunk = s_witness_chunk;
         h.witness_verdict = s_witness_verdict;
+        h.build_marker = s_build_marker;
         ethapp_session_init(&sess);
 
-        size_t n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_FIRST, TX, 8);
+        /* Which image is on the board, asked over the wire. The log is not
+           always readable, and a diagnosis aimed at the wrong build is worse
+           than no diagnosis. */
+        size_t n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_BUILD, NULL, 0);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_OK, "the build query answers, got 0x%04x",
+              sw_of(out, olen));
+        CHECK(olen == 14 && memcmp(out, "deadbeef1234", 12) == 0,
+              "with the marker and nothing else, got %zu bytes", olen);
+        printf("  ok   the build marker is readable over HID\n");
+
+        n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_FIRST, TX, 8);
         CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
         CHECK(sw_of(out, olen) == SW_OK, "a chunk is accepted, got 0x%04x",
               sw_of(out, olen));

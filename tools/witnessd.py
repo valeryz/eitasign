@@ -408,6 +408,10 @@ def listen(producer, sender, path=None):
             log("cannot open %s: %s" % (pth, e))
     if not fds:
         return 1
+    import datetime
+    mt = datetime.datetime.fromtimestamp(os.path.getmtime(__file__))
+    log("running %s, last modified %s" % (os.path.basename(__file__),
+                                          mt.strftime("%H:%M:%S")))
     log("waiting for the device to ask. The browser can hold the HID interface;")
     log("this side never touches it.")
     accs = {pth: bytearray() for pth, _ in fds}

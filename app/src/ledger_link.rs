@@ -28,6 +28,7 @@ struct EthHooks {
     confirm_typed_hashes: extern "C" fn(*mut c_void, *const u8, *const u8,
                                         *const u32, u32) -> i32,
     witness_chunk: extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32,
+    build_marker: extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> i32,
     witness_verdict: extern "C" fn(*mut c_void, u8, *mut u8, usize, *mut usize) -> i32,
     witness_announce: extern "C" fn(*mut c_void),
     witness_wanted: extern "C" fn(*mut c_void, *const u8, usize) -> i32,
@@ -869,6 +870,25 @@ extern "C" fn hook_witness_wanted(ctx: *mut c_void, raw: *const u8, len: usize) 
     1
 }
 
+/// Which image is on the board, from 0xf0 with P1=BUILD.
+///
+/// The marker is `git describe --always --dirty`, the same string the app
+/// logs at startup. Readable over HID because the log is not always readable
+/// at all: this project has twice reasoned at length about a device while
+/// looking at output from a different build of it.
+extern "C" fn hook_build_marker(_ctx: *mut c_void, out: *mut u8, cap: usize,
+                                out_len: *mut usize) -> i32 {
+    let m = env!("EITA_BUILD").as_bytes();
+    if m.len() > cap {
+        return -1;
+    }
+    unsafe {
+        core::ptr::copy_nonoverlapping(m.as_ptr(), out, m.len());
+        *out_len = m.len();
+    }
+    0
+}
+
 /// What the last simulation decided, from 0xf0 with P1=VERDICT.
 ///
 /// Read-only and side-effect free: it reports a decision the device has
@@ -1140,6 +1160,7 @@ pub fn serve(seed: wallet::Seed, panel: PanelLink,
         confirm_address: hook_confirm_address,
         confirm_typed_hashes: hook_confirm_typed_hashes,
         witness_chunk: hook_witness_chunk,
+        build_marker: hook_build_marker,
         witness_verdict: hook_witness_verdict,
         witness_announce: hook_witness_announce,
         witness_wanted: hook_witness_wanted,

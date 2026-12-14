@@ -77,6 +77,13 @@
    a SimResult the device has already finished acting on, so a host that lies
    about them changes nothing the user saw. */
 #define ETHAPP_P1_VERDICT   0x40
+/* P1 = 0x60: which build is on the board, as the ASCII marker the app logs.
+ *
+ * Not a nicety. Most of a day was lost to reading a log file that had stopped
+ * being written hours earlier, and so to not knowing which image was running
+ * while reasoning about why it misbehaved. A device that cannot be asked what
+ * it is forces every answer to be inferred. */
+#define ETHAPP_P1_BUILD     0x60
 /* Bytes of the verdict per page. One HID report carries 57 in its first
    frame; 48 leaves room and keeps the arithmetic obvious. */
 #define ETHAPP_VERDICT_PAGE 48
@@ -192,6 +199,9 @@ typedef struct {
        carrying eight changes is eighteen. One report per page is a size the
        transport is known to carry, and costs a round trip of about ten
        milliseconds each on a command nobody is waiting on. */
+    /* The build marker, ASCII, no terminator. Optional: NULL means the host
+     * is told the instruction is unsupported, which is the honest answer. */
+    int (*build_marker)(void *ctx, uint8_t *out, size_t cap, size_t *out_len);
     int (*witness_verdict)(void *ctx, uint8_t page, uint8_t *out, size_t cap,
                            size_t *len);
 

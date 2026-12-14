@@ -19,6 +19,7 @@ signature is a worse tool.
     python3 -I tools/hidtalk.py witness samples/safe_getthreshold.wit
     python3 -I tools/hidtalk.py simulate samples/safe_getthreshold.wit
     python3 -I tools/hidtalk.py verdict          # <- what the last one decided
+    python3 -I tools/hidtalk.py build            # <- which image is on the board
 
 `verdict` reads back the status and counts the device drew its last effect
 screen from. That answer exists nowhere else: a screen cannot be read by a
@@ -470,6 +471,30 @@ def show_changes(data):
             print("        0x%064x -> 0x%064x" % (before, after))
 
 
+def cmd_build(dev):
+    """Which image is on the board.
+
+    Asked over HID because the log is not always readable, and twice in this
+    project's history a long diagnosis turned out to have been about a
+    different build than the one running.
+    """
+    sw, data = dev.exchange(bytes([0xE0, 0xF0, 0x60, 0x00, 0x00]))
+    if sw == 0x6D00 or sw == 0x6E00:
+        print("this build does not answer the build query (so: older than "
+              "the one that added it)")
+        return None
+    if sw != 0x9000:
+        print("build query refused: %04x" % sw)
+        return None
+    try:
+        marker = data.decode("ascii")
+    except Exception:
+        print("build marker is not ASCII: %s" % data.hex())
+        return None
+    print("build %s" % marker)
+    return marker
+
+
 def cmd_verdict(dev):
     """Ask the device what its LAST simulation decided.
 
@@ -691,6 +716,8 @@ def main(argv):
             return 0 if push_witness(dev, open(rest[0], "rb").read()) else 1
         elif cmd == "verdict":
             return cmd_verdict(dev)
+        elif cmd == "build":
+            return 0 if cmd_build(dev) else 1
         elif cmd == "simulate":
             return cmd_simulate(dev, rest[0], rest[1] if len(rest) > 1 else None)
         else:
