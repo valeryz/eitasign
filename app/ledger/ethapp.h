@@ -77,6 +77,9 @@
    a SimResult the device has already finished acting on, so a host that lies
    about them changes nothing the user saw. */
 #define ETHAPP_P1_VERDICT   0x40
+/* Bytes of the verdict per page. One HID report carries 57 in its first
+   frame; 48 leaves room and keeps the arithmetic obvious. */
+#define ETHAPP_VERDICT_PAGE 48
 
 /* "I can serve witnesses." Sent once, with no data.
  *
@@ -179,9 +182,18 @@ typedef struct {
        0xf0 report "instruction not supported", which is the truth. */
     int (*witness_chunk)(void *ctx, int first, const uint8_t *data, size_t len);
 
-    /* What the last simulation decided. Writes at most `cap` bytes and sets
-       `*len`; returns 0 on success. Optional, like witness_chunk. */
-    int (*witness_verdict)(void *ctx, uint8_t *out, size_t cap, size_t *len);
+    /* One PAGE of what the last simulation decided, selected by P2. Writes at
+       most `cap` bytes and sets `*len`; returns 0 on success, and an empty
+       page for an index past the end, which is how a host knows to stop.
+       Optional, like witness_chunk.
+
+       Paged because the device drops reports beyond about five in a single
+       reply -- the bao1x HID transmit path, not this layer -- and a verdict
+       carrying eight changes is eighteen. One report per page is a size the
+       transport is known to carry, and costs a round trip of about ten
+       milliseconds each on a command nobody is waiting on. */
+    int (*witness_verdict)(void *ctx, uint8_t page, uint8_t *out, size_t cap,
+                           size_t *len);
 
     /* The host says it can serve witnesses. Optional. */
     void (*witness_announce)(void *ctx);

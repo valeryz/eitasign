@@ -39,6 +39,13 @@ void eita_keccak256(const uint8_t *in, size_t len, uint8_t out[32]);
  * device run a program Ethereum would not. */
 void eita_jumpdest_map(const uint8_t *code, uint64_t len, uint8_t *out);
 
+#ifdef EITA_HOST_TRACE
+int printf(const char *fmt, ...);
+#define HOST_TRACE(...) printf(__VA_ARGS__)
+#else
+#define HOST_TRACE(...) ((void)0)
+#endif
+
 /* The one host, for the hooks that take no context (see the header). */
 static WitHost *g_host;
 
@@ -256,6 +263,12 @@ static void wit_sh_hook(uint64_t op, const u256_t *addr, const u256_t *key,
 static uint64_t cb_sload(void *ctx, const u256_t *addr, const u256_t *slot, u256_t *out) {
     WitHost *H = (WitHost *)ctx;
     H->n_sload++;
+    /* No pc: the interpreter keeps it in a register and only writes it back
+     * on the way out, so state->pc reads 0 for the whole run. */
+    HOST_TRACE("[host] sload %u gas %u slot %08x\n",
+               (unsigned)H->n_sload,
+               (unsigned)(H->state ? H->state->gas_left : 0),
+               (unsigned)slot->limb[0]);
     if (H->refusal != WIT_OK) return refuse_gas(H, H->refusal);
     uint64_t g = eita_cb_sload(ctx, addr, slot, out);
     if (H->refusal != WIT_OK) { u256_zero(out); return refuse_gas(H, H->refusal); }
@@ -385,7 +398,21 @@ static void cb_log_n(void *ctx, const u256_t *self_addr, uint8_t n_topics,
      * screen that says the device cannot evaluate the transaction, and not a
      * device that dies while someone is looking at it. */
     if ((n_topics && !topics) || (len && !data)) {
-        latch(H, WIT_E_UNSUPPORTED);
+        /* The event happened; its contents did not arrive. Counted and
+         * flagged, not recorded and not refused.
+         *
+         * Refusing would be the wrong trade. A LOG changes no account and no
+         * storage slot -- it is an observation, not a state transition -- so
+         * every number a confirmation screen shows is exactly as true with an
+         * unreadable event as without one. Refusing the whole transaction
+         * would hide a correct balance diff behind a defect in a part of the
+         * engine that cannot affect it.
+         *
+         * What must not happen is the device implying it read something it
+         * did not, so `logs_unread` is reported alongside the count and the
+         * screen says the contents were not read. */
+        H->n_logs++;
+        H->logs_unread++;
         return;
     }
 
@@ -639,6 +666,14 @@ static int cb_call(void *ctx, struct CallParams *p, struct CallResult *r) {
     EvmState *parent = H->state;
     H->n_calls++;
     memset(r, 0, sizeof *r);
+    /* EITA_HOST_TRACE is for diagnosis under the rv32 harness, where a
+     * simulation that does not come back cannot be asked why. trace_step
+     * would be the natural instrument and is not usable: it takes three
+     * uint64_t arguments, and that is exactly the marshalling that is known
+     * broken on rv32 (docs/trusted-surface.md). This one takes pointers. */
+    HOST_TRACE("[host] call %u kind %d depth %u gas %u\n",
+               (unsigned)H->n_calls, (int)p->kind, (unsigned)H->depth,
+               (unsigned)p->gas);
 
     /* A refusal latched in an earlier frame must not be papered over by a
      * sub-call that happens to succeed: the latch is the whole transaction's. */
@@ -910,7 +945,32 @@ WitStatus wit_host_init(WitHost *H, const WitBundle *w, TxState *ts, ws_world *w
     H->cb.ext_code_hash = cb_ext_code_hash;
     H->cb.ext_code_copy = cb_ext_code_copy;
     H->cb.block_hash    = cb_block_hash;
+    /* LOG: installed only where the engine can call it correctly.
+     *
+     * `logEmit` (lean/Evm/CL/AsmCore.lean) stages SIX arguments into x0-x5,
+     * the ARM64 argument registers. rv32 consumes the x86-64 selection, whose
+     * `argHome` maps four registers and different ones, so on rv32 those
+     * arguments land scrambled: qemu/cbprobe.c measures topics and data
+     * arriving NULL and len arriving 0 against a host that gets all three
+     * right. Worse than wrong values, a LOG inside a sub-call then hangs the
+     * interpreter -- an ERC-20 approve never returns from eita_run.
+     *
+     * The gadget tests the slot and branches past the call when it is null
+     * (`cbzLbl x14 "7f"`). So leaving it null is not a workaround bolted on
+     * from outside: it is the engine's own documented path for a host that
+     * does not take logs, and it charges exactly the same gas.
+     *
+     * The cost is that this build cannot report events. That is recorded, not
+     * hidden: `logs_unrecorded` says so and the screen repeats it. A LOG
+     * changes no account and no storage slot, so every figure a confirmation
+     * shows is exactly as true without it -- what would not be true is a
+     * device implying it had read events when it had not. */
+#ifdef EITA_RV32
+    H->cb.log_n         = NULL;
+    H->logs_unrecorded  = 1;
+#else
     H->cb.log_n         = cb_log_n;
+#endif
     H->cb.keccak256     = cb_keccak256;
     H->cb.call          = cb_call;
     H->cb.create        = cb_create;

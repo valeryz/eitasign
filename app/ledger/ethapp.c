@@ -249,7 +249,7 @@ static int cmd_get_address(const EthHooks *h, uint8_t p1, uint8_t p2,
    The reply is a bare status word. A client sends N of these and then signs;
    if it never sends them, confirm_tx finds no bundle and says the effect is
    unexamined, which is what a wallet should say. */
-static int cmd_witness(const EthHooks *h, uint8_t p1,
+static int cmd_witness(const EthHooks *h, uint8_t p1, uint8_t p2,
                        const uint8_t *data, uint16_t dlen,
                        uint8_t *out, size_t out_cap, size_t *out_len)
 {
@@ -265,7 +265,7 @@ static int cmd_witness(const EthHooks *h, uint8_t p1,
         size_t n = 0;
         if (!h->witness_verdict)
             return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
-        if (out_cap < 2 || h->witness_verdict(h->ctx, out, out_cap - 2, &n) != 0)
+        if (out_cap < 2 || h->witness_verdict(h->ctx, p2, out, out_cap - 2, &n) != 0)
             return status_only(out, out_cap, out_len, SW_WRONG_DATA);
         out[n] = (uint8_t)(SW_OK >> 8);
         out[n + 1] = (uint8_t)(SW_OK & 0xff);
@@ -477,7 +477,7 @@ int ethapp_handle(EthSession *s, const EthHooks *h,
         ethapp_log_unhandled(cla, ins, p1, apdu[3]);
         return status_only(out, out_cap, out_len, SW_INS_UNSUPPORTED);
     case ETHAPP_INS_WITNESS:
-        return cmd_witness(h, p1, data, dlen, out, out_cap, out_len);
+        return cmd_witness(h, p1, apdu[3], data, dlen, out, out_cap, out_len);
     case ETHAPP_INS_712_STRUCT_DEF:
     case ETHAPP_INS_712_STRUCT_IMPL:
         /* The streaming protocol. Refused for now, but LOGGED: whether a host

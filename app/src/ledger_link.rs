@@ -28,7 +28,7 @@ struct EthHooks {
     confirm_typed_hashes: extern "C" fn(*mut c_void, *const u8, *const u8,
                                         *const u32, u32) -> i32,
     witness_chunk: extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32,
-    witness_verdict: extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> i32,
+    witness_verdict: extern "C" fn(*mut c_void, u8, *mut u8, usize, *mut usize) -> i32,
     witness_announce: extern "C" fn(*mut c_void),
     witness_wanted: extern "C" fn(*mut c_void, *const u8, usize) -> i32,
     confirm_tx: extern "C" fn(*mut c_void, *const u8, usize, *const u32, u32) -> i32,
@@ -614,8 +614,8 @@ fn signed_delta(before: crate::sim::U256, after: crate::sim::U256)
 fn render_changes(sim: &crate::sim::SimResult, me: &[u8; 20]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for c in sim.changes() {
+        let (mag, sign) = signed_delta(c.before, c.after);
         if c.kind == crate::sim::CH_BALANCE {
-            let (mag, sign) = signed_delta(c.before, c.after);
             let subject = if &c.account == me {
                 String::from("your ETH")
             } else {
@@ -624,12 +624,80 @@ fn render_changes(sim: &crate::sim::SimResult, me: &[u8; 20]) -> Vec<(String, St
             out.push((subject,
                       format!("{}{}", sign,
                               wallet::format_ether(&mag.to_be_bytes(), 18))));
-        } else {
-            out.push((format!("{} @{}", short_addr(&c.account), short_word(c.key)),
-                      format!("{} \u{2192} {}", short_word(c.before), short_word(c.after))));
+            continue;
+        }
+        match c.attr {
+            // The device PROVED this slot is that holder's entry in a
+            // mapping, by recomputing the key. The amount is reported in the
+            // token's own units and said to be: the number of decimals lives
+            // in the contract and has not been read, so dividing by 10^18
+            // here would be a guess dressed as a figure.
+            crate::sim::ATTR_BALANCE => {
+                let subject = if &c.who == me {
+                    format!("your {}", short_addr(&c.account))
+                } else {
+                    format!("{} of {}", short_addr(&c.account), short_addr(&c.who))
+                };
+                out.push((subject, format!("{}{} units", sign, group_u256(mag))));
+            }
+            crate::sim::ATTR_ALLOWANCE => {
+                let owner = if &c.who == me { String::from("you") }
+                            else { short_addr(&c.who) };
+                out.push((format!("{} allow {}", owner, short_addr(&c.who2)),
+                          format!("{}{} units", sign, group_u256(mag))));
+            }
+            _ => {
+                out.push((format!("{} @{}", short_addr(&c.account), short_word(c.key)),
+                          format!("{} \u{2192} {}", short_word(c.before), short_word(c.after))));
+            }
         }
     }
     out
+}
+
+/// A 256-bit amount as grouped decimal digits.
+///
+/// No decimal point: the number of decimals is a property of the contract and
+/// the device has not read it, so placing one would be inventing precision.
+/// Grouping is the most a renderer may do to a figure it cannot interpret.
+fn group_u256(v: crate::sim::U256) -> String {
+    let mut limbs = v.limb;
+    let mut digits = String::new();
+    loop {
+        // Divide the whole number by 10^9 and keep the remainder. Nine digits
+        // at a time because 10^9 fits comfortably inside the 128-bit
+        // intermediate that the shift below needs.
+        let mut rem: u128 = 0;
+        let mut zero = true;
+        for i in (0..4).rev() {
+            let cur = (rem << 64) | limbs[i] as u128;
+            limbs[i] = (cur / 1_000_000_000) as u64;
+            rem = cur % 1_000_000_000;
+            if limbs[i] != 0 {
+                zero = false;
+            }
+        }
+        if zero {
+            digits.insert_str(0, &alloc_fmt(rem as u64, false));
+            break;
+        }
+        digits.insert_str(0, &alloc_fmt(rem as u64, true));
+    }
+    // Thousands separators, applied to the assembled digits.
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A nine-digit group: zero-padded when more significant digits follow it,
+/// bare when it is the leading group.
+fn alloc_fmt(v: u64, pad: bool) -> String {
+    if pad { format!("{v:09}") } else { format!("{v}") }
 }
 
 fn group_thousands(n: u64) -> String {
@@ -647,6 +715,10 @@ fn group_thousands(n: u64) -> String {
 /// The most times the device will ask one host for a witness for one
 /// transaction before giving up and showing what it can prove unaided.
 const WITNESS_ASK_LIMIT: u32 = 2;
+
+/// Bytes of the verdict per page. Must equal ETHAPP_VERDICT_PAGE; the two are
+/// a page size, not a protocol, so a disagreement only costs a round trip.
+const VERDICT_PAGE: usize = 48;
 
 /// The host says it can serve witnesses, from 0xf0 with P1=ANNOUNCE.
 extern "C" fn hook_witness_announce(ctx: *mut c_void) {
@@ -696,7 +768,7 @@ extern "C" fn hook_witness_wanted(ctx: *mut c_void, raw: *const u8, len: usize) 
 /// already made and already shown. A host cannot use it to ask for a
 /// simulation, only to find out what one concluded -- which is the difference
 /// between an observation and a second opinion.
-extern "C" fn hook_witness_verdict(ctx: *mut c_void, out: *mut u8,
+extern "C" fn hook_witness_verdict(ctx: *mut c_void, page: u8, out: *mut u8,
                                    cap: usize, len: *mut usize) -> i32 {
     let c = unsafe { &mut *(ctx as *mut Ctx) };
     let v = c.verdict.unwrap_or_else(|| {
@@ -704,12 +776,18 @@ extern "C" fn hook_witness_verdict(ctx: *mut c_void, out: *mut u8,
         none[0] = crate::sim::VERDICT_NONE;
         none
     });
-    if cap < v.len() {
+    // A page past the end answers with nothing, which is how a host knows it
+    // has the whole thing without being told a length it would have to trust.
+    let at = (page as usize) * VERDICT_PAGE;
+    let n = if at >= v.len() { 0 } else { (v.len() - at).min(VERDICT_PAGE) };
+    if cap < n {
         return -1;
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len());
-        *len = v.len();
+        if n > 0 {
+            core::ptr::copy_nonoverlapping(v[at..].as_ptr(), out, n);
+        }
+        *len = n;
     }
     0
 }
@@ -824,15 +902,15 @@ extern "C" fn hook_confirm_tx(ctx: *mut c_void, raw: *const u8, len: usize,
                     log::info!("ledger: {} change(s), {} not shown",
                         r.n_changes, r.changes_dropped);
                 }
-                c.verdict = Some(crate::sim::encode_verdict(status, &r));
                 Some((status, r))
             };
-            if view.data_len == 0 {
-                // A transfer is not simulated, and saying "status 0" for one
-                // would be a lie of exactly the kind this command exists to
-                // prevent. Nothing ran, so nothing is reported.
-                c.verdict = None;
-            }
+            // The verdict records what ran, so it is derived from `sim` and
+            // nothing else. Keyed off `view.data_len` instead, as it briefly
+            // was, it reported "nothing has been simulated" for a transfer to
+            // a contract that HAD been simulated -- the one case the data
+            // length does not decide.
+            c.verdict = sim.as_ref()
+                .map(|(status, r)| crate::sim::encode_verdict(*status, r));
             // Used, so gone. A bundle must never be able to appear
             // beside a second, different signature -- the same reason
             // `pending_safe_tx` is taken rather than borrowed.

@@ -25,6 +25,7 @@ int printf(const char *fmt, ...);
 #define SIM_TRACE(...) ((void)0)
 #endif
 void eita_set_fork(uint64_t ord);
+void eita_keccak256(const uint8_t *data, size_t len, uint8_t out[32]);
 
 /* ---- the arena ---------------------------------------------------------
  *
@@ -89,13 +90,14 @@ const char *eita_sim_status_str(SimStatus s) {
     }
 }
 
-void eita_sim_layout(uint32_t out[6]) {
+void eita_sim_layout(uint32_t out[7]) {
     out[SIM_LAY_SIZE]        = (uint32_t)sizeof(SimResult);
     out[SIM_LAY_OFF_CHANGES] = (uint32_t)offsetof(SimResult, changes);
     out[SIM_LAY_OFF_N]       = (uint32_t)offsetof(SimResult, n_changes);
     out[SIM_LAY_OFF_DROPPED] = (uint32_t)offsetof(SimResult, changes_dropped);
     out[SIM_LAY_CHANGE_SIZE] = (uint32_t)sizeof(SimChange);
     out[SIM_LAY_OFF_BEFORE]  = (uint32_t)offsetof(SimChange, before);
+    out[SIM_LAY_OFF_ATTR]    = (uint32_t)offsetof(SimChange, attr);
 }
 
 static void addr_from_bytes(u256_t *out, const uint8_t a[20]) {
@@ -139,6 +141,115 @@ static void bytes_from_addr(uint8_t out[20], const u256_t *a) {
  * The walk is over the bundle's accounts rather than the engine's world
  * because the bundle is the bounded thing: its account count is checked at
  * open, so this cannot be made to run long by a transaction. */
+/* ---- naming a storage slot ---------------------------------------------
+ *
+ * A slot key is a hash, so a screen can only say what it is by RECOMPUTING
+ * it. Solidity puts `mapping(address => uint256)` declared at slot k at
+ * keccak256(pad32(holder) || pad32(k)), and the nested allowance mapping one
+ * level further in. Both are derivable from things the device already has:
+ * the addresses in the transaction, and a small range of k.
+ *
+ * So the device tries them. A match is a PROOF that the slot is that
+ * holder's entry in that mapping -- nothing else reaches that key without
+ * breaking keccak -- and a miss leaves the slot shown as hex, which is the
+ * honest rendering of a slot whose meaning was not established.
+ *
+ * The scan is bounded by constants rather than by anything in the
+ * transaction, so a hostile bundle cannot make it run long.
+ */
+#define ATTR_SLOTS      16u   /* declared mapping slots to try */
+#define ATTR_CANDIDATES  8u   /* addresses to try as the holder */
+
+typedef struct {
+    uint8_t  a[ATTR_CANDIDATES][20];
+    uint32_t n;
+} AddrSet;
+
+static void addrset_add(AddrSet *s, const uint8_t a[20]) {
+    for (uint32_t i = 0; i < s->n; i++)
+        if (memcmp(s->a[i], a, 20) == 0) return;
+    if (s->n < ATTR_CANDIDATES) memcpy(s->a[s->n++], a, 20);
+}
+
+/* Every address-shaped word in the calldata, plus the parties to the
+ * transaction. An ABI-encoded address is a 32-byte word whose top 12 bytes
+ * are zero, which is a shape, not a type -- so this over-collects, and that
+ * is fine: a candidate that is not really an address simply never matches. */
+static void addrset_from_tx(AddrSet *set, const uint8_t *from,
+                            const uint8_t *to, const uint8_t *data,
+                            uint32_t data_len) {
+    addrset_add(set, from);
+    addrset_add(set, to);
+    if (data_len <= 4) return;
+    for (uint32_t off = 4; off + 32 <= data_len; off += 32) {
+        const uint8_t *w = data + off;
+        int zero = 1;
+        for (int i = 0; i < 12; i++) if (w[i]) { zero = 0; break; }
+        if (zero) addrset_add(set, w + 12);
+    }
+}
+
+static void pad32(uint8_t out[32], const uint8_t a[20]) {
+    memset(out, 0, 12);
+    memcpy(out + 12, a, 20);
+}
+
+static void word32(uint8_t out[32], uint32_t v) {
+    memset(out, 0, 32);
+    out[31] = (uint8_t)v;
+    out[30] = (uint8_t)(v >> 8);
+}
+
+static void key_be(uint8_t out[32], const u256_t *k) {
+    for (int limb = 0; limb < 4; limb++) {
+        uint64_t v = k->limb[limb];
+        uint8_t *q = out + (3 - limb) * 8;
+        for (int i = 7; i >= 0; i--) { q[i] = (uint8_t)(v & 0xff); v >>= 8; }
+    }
+}
+
+/* Try to name `key`. Writes into `c` and returns non-zero on a match. */
+static int attribute_slot(SimChange *c, const AddrSet *set) {
+    uint8_t want[32], buf[64], h[32];
+    key_be(want, &c->key);
+
+    for (uint32_t k = 0; k < ATTR_SLOTS; k++) {
+        word32(buf + 32, k);
+        for (uint32_t i = 0; i < set->n; i++) {
+            pad32(buf, set->a[i]);
+            eita_keccak256(buf, 64, h);
+            if (memcmp(h, want, 32) == 0) {
+                c->attr = SIM_ATTR_BALANCE;
+                memcpy(c->who, set->a[i], 20);
+                c->slot_index = (uint8_t)k;
+                return 1;
+            }
+        }
+    }
+    /* The nested mapping: keccak(pad(spender) || keccak(pad(owner) || k)). */
+    for (uint32_t k = 0; k < ATTR_SLOTS; k++) {
+        for (uint32_t i = 0; i < set->n; i++) {
+            uint8_t inner[32];
+            pad32(buf, set->a[i]);
+            word32(buf + 32, k);
+            eita_keccak256(buf, 64, inner);
+            for (uint32_t j = 0; j < set->n; j++) {
+                pad32(buf, set->a[j]);
+                memcpy(buf + 32, inner, 32);
+                eita_keccak256(buf, 64, h);
+                if (memcmp(h, want, 32) == 0) {
+                    c->attr = SIM_ATTR_ALLOWANCE;
+                    memcpy(c->who, set->a[i], 20);
+                    memcpy(c->who2, set->a[j], 20);
+                    c->slot_index = (uint8_t)k;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 typedef struct {
     SimRig    *R;
     SimResult *out;
@@ -179,7 +290,7 @@ static void slot_visit(const uint64_t *key, const uint64_t *val, void *ctx) {
     note_change(w->out, SIM_CH_STORAGE, w->addr, &k, &before, &after);
 }
 
-static void collect_changes(SimRig *R, SimResult *out) {
+static void collect_changes(SimRig *R, SimResult *out, const AddrSet *set) {
     uint32_t n = R->b.h->n_accounts;
     for (uint32_t i = 0; i < n; i++) {
         const WitAccount *a = &R->b.accounts[i];
@@ -197,6 +308,12 @@ static void collect_changes(SimRig *R, SimResult *out) {
         memcpy(w.addr, addr, 20);
         eita_ws_map(R->ws, i, slot_visit, &w);
     }
+    /* Naming happens after the walk, not inside it: the walk is over a hash
+     * table and must stay short, and an attribution that fails costs the same
+     * whether it is attempted once or once per probe. */
+    for (uint32_t i = 0; i < out->n_changes; i++)
+        if (out->changes[i].kind == SIM_CH_STORAGE)
+            attribute_slot(&out->changes[i], set);
 }
 
 SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
@@ -318,18 +435,36 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     out->n_sload = R->H.n_sload;
     out->n_sstore = R->H.n_sstore;
     out->n_logs = R->H.n_logs;
+    out->logs_unrecorded = R->H.logs_unrecorded;
     out->n_calls = R->H.n_calls;
     out->max_depth = R->H.max_depth;
     out->gas_used = (tx.gas_limit > s->gas_left) ? tx.gas_limit - s->gas_left : 0;
 
-    if (outcome == WIT_E_REVERT) {
-        out->reverted = 1;
-    } else if (outcome != WIT_OK) {
+    if (outcome != WIT_OK && outcome != WIT_E_REVERT)
         return SIM_E_REFUSED;
-    }
+
+    /* Did the TOP frame revert?
+     *
+     * `EvmState.reverted` is the engine's own answer and the only one that is
+     * about this frame. wit_host_outcome's WIT_E_REVERT is a different claim
+     * -- that a reverting SUB-call's state could not be fully restored, which
+     * is a refusal -- and reading it as "the transaction reverts" left this
+     * reporting `success` for an ERC-20 transfer that failed on an
+     * insufficient balance, with the Error(string) payload sitting in the
+     * returned data. A device that calls a failure a success is worse than
+     * one that says nothing. */
+    out->reverted = (s->reverted != 0) || (outcome == WIT_E_REVERT);
 
     SIM_TRACE("[sim] 7 diff the world against the proofs\n");
-    collect_changes(R, out);
+    {
+        AddrSet set;
+        memset(&set, 0, sizeof set);
+        uint8_t from_b[20], to_b[20];
+        bytes_from_addr(from_b, &from);
+        bytes_from_addr(to_b, &tx.to);
+        addrset_from_tx(&set, from_b, to_b, tx.data, (uint32_t)tx.data_len);
+        collect_changes(R, out, &set);
+    }
 
     out->ret_len = (uint32_t)s->returndata_size;
     if (s->returndata && s->returndata_size) {

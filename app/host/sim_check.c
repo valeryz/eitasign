@@ -97,5 +97,43 @@ int main(int argc, char **argv) {
             printf("%02x", r.ret[i]);
     }
     printf("\n");
+
+    /* What moved. Printed as before -> after so the claim is CHECKABLE: the
+     * before side must equal what eth_getBalance or eth_getStorageAt says at
+     * the bundle's block, and nothing in this program computed it. */
+    printf("  changes     %u", r.n_changes);
+    if (r.changes_dropped) printf(" (+%u not kept)", r.changes_dropped);
+    printf("\n");
+    for (uint32_t i = 0; i < r.n_changes; i++) {
+        const SimChange *c = &r.changes[i];
+        printf("    0x");
+        for (int j = 0; j < 20; j++) printf("%02x", c->account[j]);
+        if (c->kind == SIM_CH_STORAGE) {
+            if (c->attr == SIM_ATTR_BALANCE) {
+                printf("  balanceOf[0x");
+                for (int j = 0; j < 20; j++) printf("%02x", c->who[j]);
+                printf("] (mapping at slot %u)", c->slot_index);
+            } else if (c->attr == SIM_ATTR_ALLOWANCE) {
+                printf("  allowance[0x");
+                for (int j = 0; j < 20; j++) printf("%02x", c->who[j]);
+                printf("][0x");
+                for (int j = 0; j < 20; j++) printf("%02x", c->who2[j]);
+                printf("] (slot %u)", c->slot_index);
+            } else {
+                printf("  slot 0x");
+                for (int j = 3; j >= 0; j--)
+                    printf("%016llx", (unsigned long long)c->key.limb[j]);
+            }
+        } else {
+            printf("  ETH balance");
+        }
+        printf("\n      0x");
+        for (int j = 3; j >= 0; j--)
+            printf("%016llx", (unsigned long long)c->before.limb[j]);
+        printf("\n   -> 0x");
+        for (int j = 3; j >= 0; j--)
+            printf("%016llx", (unsigned long long)c->after.limb[j]);
+        printf("\n");
+    }
     return 0;
 }

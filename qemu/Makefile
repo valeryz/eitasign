@@ -21,13 +21,24 @@ OBJCOPY ?= riscv64-elf-objcopy
 SIZE  ?= riscv64-elf-size
 QEMU  ?= qemu-system-riscv32
 
+# The watchdog deadline, in CLINT ticks (10 MHz on -machine virt). Generous by
+# default -- verifying a 50 KB bundle at this width is not fast -- and worth
+# shortening (WATCHDOG_TICKS=30000000) when chasing a run that never returns.
+WATCHDOG_TICKS ?= 1200000000
+
 # -ffreestanding because there is no libc; EITA_RV32 selects the ILP32
 # EvmState, which is the whole point of running this at all.
 CFLAGS := -march=rv32imac_zicsr -mabi=ilp32 -O2 -g -std=c11 \
           -ffreestanding -fno-builtin -Wall -Wextra -Wno-unused-function \
           -DEITA_RV32 -DEITA_NO_LEAN_WRAPPER -DEITA_SIM_TRACE \
           $(if $(filter ../samples/safe_getthreshold.wit,$(WIT)),-DEXPECT_THRESHOLD_1,) \
-          -I$(HOST) -I$(WAL) -I$(EVM) -I$(EVM)/rv32/include -I$(LEANC)
+          -I$(HOST) -I$(WAL) -I$(EVM) -I$(EVM)/rv32/include -I$(LEANC) \
+          -DWATCHDOG_TICKS=$(WATCHDOG_TICKS) \
+          $(EXTRA)
+
+# EXTRA is for one-off diagnosis, e.g. EXTRA=-DEITA_HOST_TRACE to have every
+# CALL frame announce itself. Changing it changes CFLAGS, and the objects
+# depend on the Makefile, so a rebuild happens on its own.
 
 LDFLAGS := -nostdlib -nostartfiles -T virt.ld -Wl,--gc-sections
 
@@ -54,7 +65,7 @@ PROBE_SRC := cbprobe_main.c cbprobe.c runtime.c \
        $(LEANC)/keccak.c
 PROBE := $(BUILD)/cbprobe.elf
 
-$(PROBE): $(PROBE_SRC) start.S $(EVM)/handlers-rv32.S virt.ld | $(BUILD)
+$(PROBE): $(PROBE_SRC) start.S $(EVM)/handlers-rv32.S virt.ld Makefile | $(BUILD)
 	$(RVCC) $(CFLAGS) $(LDFLAGS) -o $@ $(PROBE_SRC) start.S $(EVM)/handlers-rv32.S -lgcc
 
 probe: $(PROBE)
@@ -72,7 +83,7 @@ run: $(ELF)
 	@cat $(BUILD)/serial.txt
 	@grep -q '^PASS' $(BUILD)/serial.txt
 
-$(ELF): $(SRC) $(ASM) virt.ld | $(BUILD)
+$(ELF): $(SRC) $(ASM) virt.ld Makefile | $(BUILD)
 	$(RVCC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC) $(ASM) -lgcc
 	@$(SIZE) $@
 
@@ -82,9 +93,22 @@ $(ELF): $(SRC) $(ASM) virt.ld | $(BUILD)
 # expected answer for a bundle it has never seen.
 WIT ?= ../samples/safe_getthreshold.wit
 
-# The bundle is generated, so regenerate it when the sample moves.
-bundle.c: $(WIT) gen_bundle.py
-	python3 -I gen_bundle.py $< $@
+# The bundle is generated, so regenerate it when the sample moves -- or when
+# WIT names a DIFFERENT sample. Depending on the file alone is not enough:
+# pointing WIT at an older bundle leaves bundle.c newer than it, make does
+# nothing, and the harness reports the previous bundle's result in full
+# confidence. The stamp records which path was used, so a change of path
+# is a change of dependency.
+WIT_STAMP := $(BUILD)/wit.stamp
+
+.PHONY: force
+$(WIT_STAMP): force | $(BUILD)
+	@echo "$(WIT)" > $@.new
+	@cmp -s $@.new $@ || mv $@.new $@
+	@rm -f $@.new
+
+bundle.c: $(WIT) gen_bundle.py $(WIT_STAMP)
+	python3 -I gen_bundle.py $(WIT) $@
 
 $(BUILD):
 	mkdir -p $(BUILD)

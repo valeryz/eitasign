@@ -41,6 +41,7 @@ struct Stub {
     size_t  wit_len;
     int     wit_chunks;
     int     verdict_calls;
+    uint8_t verdict_page;
 };
 
 static int s_address(void *ctx, uint8_t out[20], const uint32_t *path, uint32_t n) {
@@ -131,15 +132,21 @@ static int s_witness_chunk(void *ctx, int first, const uint8_t *data, size_t len
 
 /* Answers with a recognisable body so the test can tell a real answer from a
    zeroed buffer. */
-static int s_witness_verdict(void *ctx, uint8_t *out, size_t cap, size_t *len) {
+static int s_witness_verdict(void *ctx, uint8_t page, uint8_t *out, size_t cap,
+                             size_t *len) {
     struct Stub *st = ctx;
     st->verdict_calls++;
-    if (cap < 76)
+    st->verdict_page = page;
+    /* Two pages of 48, then nothing -- the shape a real verdict has. */
+    size_t total = 96, at = (size_t)page * ETHAPP_VERDICT_PAGE;
+    size_t n = at >= total ? 0 : total - at;
+    if (n > ETHAPP_VERDICT_PAGE) n = ETHAPP_VERDICT_PAGE;
+    if (cap < n)
         return -1;
-    memset(out, 0, 76);
-    out[0] = 0;            /* ok */
-    out[9] = 0x42;         /* low byte of gas_used */
-    *len = 76;
+    memset(out, 0, n);
+    if (n && page == 0) { out[0] = 0; out[9] = 0x42; }
+    if (n && page == 1) out[0] = 0x5a;
+    *len = n;
     return 0;
 }
 
@@ -633,12 +640,25 @@ int main(void) {
         n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_VERDICT, NULL, 0);
         CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
         CHECK(sw_of(out, olen) == SW_OK, "answered, got 0x%04x", sw_of(out, olen));
-        CHECK(olen == 78, "76 body bytes + status, got %zu", olen);
+        CHECK(olen == 50, "48 body bytes + status, got %zu", olen);
         CHECK(out[0] == 0 && out[9] == 0x42, "the body is the hook's, not zeros");
         CHECK(st.verdict_calls == 1, "asked once, %d", st.verdict_calls);
         CHECK(st.wit_chunks == 2,
               "and asking does not feed the accumulator, %d", st.wit_chunks);
-        printf("  ok   the verdict reports and does not accumulate\n");
+
+        /* P2 selects the page, and a page past the end is EMPTY rather than
+           an error: that is how a host knows it has the whole verdict without
+           being told a length it would have to trust. */
+        n = build_p2(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_VERDICT, 1, NULL, 0);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(st.verdict_page == 1, "P2 selected page 1, got %u", st.verdict_page);
+        CHECK(olen == 50 && out[0] == 0x5a, "page 1 is page 1, %zu bytes", olen);
+        n = build_p2(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_VERDICT, 9, NULL, 0);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_OK, "a page past the end is not an error");
+        CHECK(olen == 2, "and is empty, got %zu", olen);
+        printf("  ok   the verdict pages, ends with an empty page, and does \
+not accumulate\n");
 
         /* A buffer too small for the body must fail as a refusal, not a
            partial answer a host would read as a verdict. */

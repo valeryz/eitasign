@@ -253,7 +253,8 @@ void  eita_rv32_free(void *p) { free(p); }
  * hang to be guessed at -- on rv32 a misaligned load, an illegal instruction
  * and a wild jump all present as "it stopped answering", and they call for
  * completely different fixes. */
-__attribute__((noreturn)) void eita_qemu_trap(uint32_t cause, uint32_t epc, uint32_t tval)
+__attribute__((noreturn)) void eita_qemu_trap(uint32_t cause, uint32_t epc, uint32_t tval,
+                                              uint32_t s1, uint32_t s2, uint32_t s5)
 {
     static const char *names[16] = {
         "instruction address misaligned", "instruction access fault",
@@ -268,6 +269,12 @@ __attribute__((noreturn)) void eita_qemu_trap(uint32_t cause, uint32_t epc, uint
     if (cause & 0x80000000u) printf("interrupt %u", (unsigned)(cause & 0x7fffffffu));
     else printf("%s (mcause %u)", cause < 16 ? names[cause] : "?", (unsigned)cause);
     printf("\n    mepc  0x%x\n    mtval 0x%x\n", (unsigned)epc, (unsigned)tval);
+    /* Interrupt 7 is the watchdog: nothing else enables a timer here. */
+    if (cause == 0x80000007u)
+        printf("    WATCHDOG -- the run did not come back.\n");
+    printf("    engine, if the trap came from the interpreter:"
+           " pc %u  sp %u  gas %u\n",
+           (unsigned)s1, (unsigned)(s2 >> 5), (unsigned)s5);
     finish(73);
 }
 

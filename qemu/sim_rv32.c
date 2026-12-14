@@ -19,6 +19,7 @@ int printf(const char *fmt, ...);
 
 extern const unsigned char bundle_bytes[];
 extern const unsigned int  bundle_len;
+extern const char           bundle_name[];
 unsigned long eita_qemu_malloc_calls(void);
 
 /* The account the firmware derives from its keystore. Not a secret, and not
@@ -39,6 +40,7 @@ static const char *sim_name(SimStatus s)
     case SIM_E_NO_ACCOUNT:   return "the recipient is not in the bundle";
     case SIM_E_MEMORY:       return "no room to run";
     case SIM_E_REFUSED:      return "the engine stopped on something it cannot model";
+    case SIM_E_BALANCE:      return "the sender cannot afford this transaction";
     }
     return "?";
 }
@@ -60,9 +62,25 @@ static const uint8_t *candidate_tx(const uint8_t *b, uint32_t n, uint32_t *out_l
 
 int main(void)
 {
+#ifdef EITA_WDT_SELFTEST
+    /* Does the watchdog work at all? Report the interrupt state and then spin
+     * on purpose. If "*** TRAP: interrupt 7" does not follow, the instrument
+     * is broken and nothing measured with it means anything. */
+    {
+        unsigned ms, mi, mp;
+        __asm__ volatile("csrr %0, mstatus" : "=r"(ms));
+        __asm__ volatile("csrr %0, mie"     : "=r"(mi));
+        __asm__ volatile("csrr %0, mip"     : "=r"(mp));
+        printf("[wdt] mstatus %x mie %x mip %x  mtimecmp %x:%x  mtime %x\n",
+               ms, mi, mp,
+               *(volatile unsigned *)0x2004004u, *(volatile unsigned *)0x2004000u,
+               *(volatile unsigned *)0x200bff8u);
+        for (;;) { }
+    }
+#endif
     printf("eitasign rv32 harness -- %u-bit pointers, %u-byte EvmState slots\n",
            (unsigned)(sizeof(void *) * 8), (unsigned)sizeof(uint64_t));
-    printf("bundle %u bytes\n", bundle_len);
+    printf("bundle %s, %u bytes\n", bundle_name, bundle_len);
 
     uint32_t tx_len = 0;
     const uint8_t *tx = candidate_tx(bundle_bytes, bundle_len, &tx_len);
@@ -101,7 +119,17 @@ int main(void)
         const SimChange *c = &r.changes[i];
         printf("    %s 0x", c->kind == SIM_CH_BALANCE ? "balance" : "storage");
         for (int j = 0; j < 20; j++) printf("%02x", c->account[j]);
-        if (c->kind == SIM_CH_STORAGE) {
+        if (c->kind == SIM_CH_STORAGE && c->attr == SIM_ATTR_BALANCE) {
+            printf(" balanceOf[0x");
+            for (int j = 0; j < 20; j++) printf("%02x", c->who[j]);
+            printf("] slot %u", c->slot_index);
+        } else if (c->kind == SIM_CH_STORAGE && c->attr == SIM_ATTR_ALLOWANCE) {
+            printf(" allowance[0x");
+            for (int j = 0; j < 20; j++) printf("%02x", c->who[j]);
+            printf("][0x");
+            for (int j = 0; j < 20; j++) printf("%02x", c->who2[j]);
+            printf("] slot %u", c->slot_index);
+        } else if (c->kind == SIM_CH_STORAGE) {
             printf(" slot %016llx%016llx%016llx%016llx",
                    (unsigned long long)c->key.limb[3], (unsigned long long)c->key.limb[2],
                    (unsigned long long)c->key.limb[1], (unsigned long long)c->key.limb[0]);

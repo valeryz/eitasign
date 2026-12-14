@@ -135,17 +135,28 @@ pub struct SimChange {
     pub key: U256,
     pub before: U256,
     pub after: U256,
+    /// What the device PROVED the slot to be, by recomputing the mapping
+    /// hash. Never a label from the host and never an inference from a
+    /// selector: see `attribute_slot` in wit_sim.c.
+    pub attr: u8,
+    pub who: [u8; 20],
+    pub who2: [u8; 20],
+    pub slot_index: u8,
 }
 
 impl Default for SimChange {
     fn default() -> Self {
         Self { kind: 0, account: [0; 20], key: U256::default(),
-               before: U256::default(), after: U256::default() }
+               before: U256::default(), after: U256::default(),
+               attr: 0, who: [0; 20], who2: [0; 20], slot_index: 0 }
     }
 }
 
 pub const CH_BALANCE: u8 = 0;
 pub const CH_STORAGE: u8 = 1;
+pub const ATTR_NONE: u8 = 0;
+pub const ATTR_BALANCE: u8 = 1;
+pub const ATTR_ALLOWANCE: u8 = 2;
 pub const MAX_CHANGES: usize = 8;
 
 /// Mirrors `SimResult` in app/host/wit_sim.h. Field order and types must
@@ -212,9 +223,9 @@ unsafe extern "C" {
 /// two width bugs this tree has already paid for were both invisible to every
 /// host test and would both have been caught here.
 pub fn check_layout() -> Result<(), (&'static str, u32, u32)> {
-    let mut c = [0u32; 6];
+    let mut c = [0u32; 7];
     unsafe { eita_sim_layout(c.as_mut_ptr()) };
-    let want: [(&'static str, u32, u32); 6] = [
+    let want: [(&'static str, u32, u32); 7] = [
         ("sizeof(SimResult)", c[0], core::mem::size_of::<SimResult>() as u32),
         ("offsetof(changes)", c[1], core::mem::offset_of!(SimResult, changes) as u32),
         ("offsetof(n_changes)", c[2], core::mem::offset_of!(SimResult, n_changes) as u32),
@@ -223,6 +234,8 @@ pub fn check_layout() -> Result<(), (&'static str, u32, u32)> {
         ("sizeof(SimChange)", c[4], core::mem::size_of::<SimChange>() as u32),
         ("offsetof(SimChange.before)", c[5],
          core::mem::offset_of!(SimChange, before) as u32),
+        ("offsetof(SimChange.attr)", c[6],
+         core::mem::offset_of!(SimChange, attr) as u32),
     ];
     for (what, in_c, in_rust) in want {
         if in_c != in_rust {
@@ -272,13 +285,19 @@ pub fn run(bundle: &[u8], tx: &[u8], sender: &[u8; 20]) -> (SimStatus, SimResult
 /// byte 76      how many changes follow
 /// byte 77      how many MORE the device found and did not keep
 /// 78..         each change: kind(1) account(20) key(32) before(32) after(32)
-pub const CHANGE_WIRE: usize = 1 + 20 + 32 + 32 + 32;
+///              attr(1) who(20) who2(20) slot_index(1)
+pub const CHANGE_WIRE: usize = 1 + 20 + 32 + 32 + 32 + 1 + 20 + 20 + 1;
 pub const VERDICT_LEN: usize = 78 + MAX_CHANGES * CHANGE_WIRE;
 
-/// The response buffer the serving loop hands to `ethapp_handle`, which must
-/// hold the body and the two status bytes. Checked here rather than
-/// discovered as "no room for the response" at the moment a host asks.
-const _: () = assert!(VERDICT_LEN + 2 <= 1024);
+/// The verdict is read a page at a time, so what has to fit in a reply is a
+/// page, not the whole thing. What the whole thing has to fit is a `u8` page
+/// index -- 256 pages is the hard ceiling, and exceeding it would silently
+/// make the tail unreadable rather than fail to build.
+///
+/// The earlier form of this assertion checked `VERDICT_LEN + 2 <= 1024`,
+/// which was right while the verdict came back in one reply and caught this
+/// very change when it stopped being right.
+const _: () = assert!(VERDICT_LEN.div_ceil(48) <= 255);
 
 pub fn encode_verdict(status: SimStatus, r: &SimResult) -> [u8; VERDICT_LEN] {
     let mut v = [0u8; VERDICT_LEN];
@@ -305,6 +324,10 @@ pub fn encode_verdict(status: SimStatus, r: &SimResult) -> [u8; VERDICT_LEN] {
         v[at + 21..at + 53].copy_from_slice(&c.key.to_be_bytes());
         v[at + 53..at + 85].copy_from_slice(&c.before.to_be_bytes());
         v[at + 85..at + 117].copy_from_slice(&c.after.to_be_bytes());
+        v[at + 117] = c.attr;
+        v[at + 118..at + 138].copy_from_slice(&c.who);
+        v[at + 138..at + 158].copy_from_slice(&c.who2);
+        v[at + 158] = c.slot_index;
     }
     v
 }

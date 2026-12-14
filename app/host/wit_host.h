@@ -189,6 +189,19 @@ typedef struct WitHost {
     u256_t          *balances;
     uint32_t         n_balances;
 
+    /* Events whose contents did not arrive, counted separately from n_logs.
+     * Nonzero means the rv32 callback marshalling bug (docs/trusted-surface.md,
+     * qemu/cbprobe.c): the event fired and charged its gas, and its topics and
+     * data were not readable. State effects are unaffected -- a LOG changes no
+     * account and no slot -- but a screen must not imply it read what it did
+     * not. */
+    uint64_t         logs_unread;
+
+    /* Set when this build does not install a LOG callback at all, so events
+     * fire, charge their gas, and are not seen. See wit_host.c. A screen must
+     * say so rather than report "0 events". */
+    uint32_t         logs_unrecorded;
+
     /* The deployment a refused CREATE/CREATE2 would have made. Valid when
      * `n_creates > 0`. The address is DERIVED here (wit_create.c), so a
      * refusal can name the contract — which is the whole of what the device

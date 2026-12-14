@@ -414,7 +414,7 @@ SIM_STATUS = {
     0xff: "nothing has been simulated",
 }
 
-CHANGE_WIRE = 1 + 20 + 32 + 32 + 32
+CHANGE_WIRE = 1 + 20 + 32 + 32 + 32 + 1 + 20 + 20 + 1
 
 
 def _dec18(n, dp=18):
@@ -450,9 +450,21 @@ def show_changes(data):
         before = int.from_bytes(data[at + 53:at + 85], "big")
         after = int.from_bytes(data[at + 85:at + 117], "big")
         d = after - before
+        attr = data[at + 117]
+        who = data[at + 118:at + 138].hex()
+        who2 = data[at + 138:at + 158].hex()
+        slot_index = data[at + 158]
         if kind == 0:
             print("    0x%s  ETH %s%s" % (acct, "+" if d >= 0 else "-", _dec18(abs(d))))
             print("        %s -> %s wei" % (before, after))
+        elif attr == 1:
+            print("    0x%s  balanceOf[0x%s] (mapping at slot %d)"
+                  % (acct, who, slot_index))
+            print("        %d -> %d  (%s%d units)" % (before, after, "+" if d >= 0 else "-", abs(d)))
+        elif attr == 2:
+            print("    0x%s  allowance[0x%s][0x%s] (slot %d)"
+                  % (acct, who, who2, slot_index))
+            print("        %d -> %d  (%s%d units)" % (before, after, "+" if d >= 0 else "-", abs(d)))
         else:
             print("    0x%s  slot 0x%064x" % (acct, key))
             print("        0x%064x -> 0x%064x" % (before, after))
@@ -466,10 +478,20 @@ def cmd_verdict(dev):
     bytes cannot change what the user was shown. Layout is documented beside
     `encode_verdict` in app/src/sim.rs.
     """
-    sw, data = dev.exchange("e0f0400000")
-    if sw != 0x9000:
-        print("the device refused the question: sw=%04x" % sw)
-        return 1
+    # Paged, 48 bytes at a time: the device drops reports beyond about five in
+    # a single reply, so a verdict carrying eight changes cannot come back in
+    # one. An empty page ends it, which means this side never has to be told a
+    # length it would then have to trust.
+    data = bytearray()
+    for page in range(64):
+        sw, part = dev.exchange(bytes([0xE0, 0xF0, 0x40, page, 0x00]))
+        if sw != 0x9000:
+            print("the device refused page %d: sw=%04x" % (page, sw))
+            return 1
+        if not part:
+            break
+        data += part
+    data = bytes(data)
     if len(data) < 76:
         print("short verdict: %d bytes" % len(data))
         return 1

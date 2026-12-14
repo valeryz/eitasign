@@ -465,6 +465,48 @@ differential theorem that both backends compute the same sp-relative
 displacement for the same item — decidable, and `native_decide`-shaped like
 the twenty that already exist.
 
+## The keccak memo was thread-local, and nothing on the device has TLS (2026-12-14, FIXED)
+
+This is the bug that stopped on-device simulation of every contract that
+touches a mapping, which is every ERC-20 and every NFT.
+
+`eita_compute.c` kept a 256-entry direct-mapped cache in front of the 64-byte
+KECCAK256 that Solidity mapping slots are made of, declared `_Thread_local` so
+two host threads could not corrupt each other's entry. A freestanding target
+has no thread-local storage: nothing sets `tp`, so the table resolved off a
+wild base. Under QEMU `tp` is zero and the first 64-byte hash faulted reading
+`full` at offset 96 of entry 10 -- address 0x42a, which is how the diagnosis
+was confirmed: 10 * 97 + 96 is exactly that, and 97 is `sizeof(KMemo)`.
+
+One load. It sits inside the first mapping-slot hash, which is why
+`getThreshold` on a Safe (no SHA3 in that frame) simulated correctly for days
+while an ERC-20 approve did not come back.
+
+Fixed upstream (eita-evm 96fbc8b): `EITA_RV32` or `EITA_NO_TLS` selects a
+plain static table. Hosted builds keep the thread-local they had.
+
+**What this cost, and the lesson that generalises.** The fault was invisible
+for most of a day because the harness could not report it. `mtvec` was loaded
+with a label that happened to sit on an odd half-word, so its low two bits --
+which are the MODE field -- selected a reserved mode. Every trap went
+somewhere between instructions instead of to the handler, and a load fault
+became a wander rather than a report. "The simulation hangs" was really "the
+simulation faults and the machine has nowhere to say so."
+
+Three instruments were added, and the order matters: each one was necessary
+before the next measurement meant anything.
+
+* `trap_entry` is now `.p2align 2`. A fault reports.
+* A machine-timer watchdog (`WATCHDOG_TICKS`) fires once and prints `mepc`,
+  `mtval` and the interpreter's live pc/sp/gas. This is what finally named the
+  faulting instruction. `-d exec` could not: it logs about six thousand blocks
+  a second, so a seventy-second trace never left bundle verification, and
+  every histogram taken from one was a histogram of startup.
+* `EITA_WDT_SELFTEST` spins on purpose so the watchdog can be shown to fire.
+  Without it the instrument's silence is indistinguishable from a healthy run,
+  and it was in fact silent for three runs -- a label placed after the .bss
+  loop's branch target, so the arming code was fall-through-only and never ran.
+
 ## Three host callbacks are mis-marshalled on rv32 (2026-12-14, OPEN)
 
 Found immediately after the above, by the same method, and still open.

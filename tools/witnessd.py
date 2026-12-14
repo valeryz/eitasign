@@ -26,6 +26,11 @@ question is a few hundred milliseconds rather than several seconds.
 
     python3 -I tools/witnessd.py serve
     python3 -I tools/witnessd.py sign 02e983aa...
+    python3 -I tools/witnessd.py sign 02e9... --rpc https://my-node.example
+
+The endpoint comes from --rpc, else $ETH_RPC_URL, else a public Sepolia one.
+A configured endpoint that does not answer falls back to the public one and
+says so.
 
 `serve` holds the device and listens on 127.0.0.1:8732 for transactions to
 sign. `sign` is the same loop run once, for a transaction given on the command
@@ -62,6 +67,12 @@ def log(msg):
     print("[witnessd] %s" % msg, flush=True)
 
 
+class Unreachable(Exception):
+    """No usable RPC endpoint. Reported as one line, not as a traceback: it is
+    a fact about the network, not a bug in this program, and a stack trace
+    tells the reader nothing they can act on."""
+
+
 class Producer:
     """The witness side. Shells out to host/make_witness.py.
 
@@ -76,24 +87,45 @@ class Producer:
         self.verbose = verbose
         self.built = 0
 
-    def warm(self):
-        """Prove the endpoint answers before a device is waiting on it.
-
-        A daemon that discovers its RPC is unreachable at the moment someone
-        is looking at a confirmation screen has failed at the one thing it is
-        for.
-        """
-        t0 = time.time()
+    @staticmethod
+    def _block_number(url):
+        """`eth_blockNumber` from `url`, or None. Never raises."""
         out = subprocess.run(
-            ["curl", "-s", "--max-time", "10", self.rpc,
+            ["curl", "-s", "--max-time", "8", url,
              "-H", "content-type: application/json",
              "--data", '{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}'],
             capture_output=True, text=True)
         try:
-            n = int(json.loads(out.stdout)["result"], 16)
+            return int(json.loads(out.stdout)["result"], 16)
         except Exception:
-            raise RuntimeError("the RPC endpoint %s did not answer "
-                               "eth_blockNumber" % self.rpc)
+            return None
+
+    def warm(self):
+        """Prove an endpoint answers before a device is waiting on one.
+
+        A daemon that discovers its RPC is unreachable at the moment someone
+        is looking at a confirmation screen has failed at the one thing it is
+        for -- so the check happens here, at startup, and not on the path a
+        person is waiting on.
+
+        A configured endpoint that does not answer falls back to the public
+        one, LOUDLY. Silently switching which node answers "what is the state
+        of the chain" would be the wrong kind of convenience; saying so and
+        carrying on is the right kind, and the producer refuses anyway if the
+        endpoint turns out to be on a different chain than the bundle is for.
+        """
+        t0 = time.time()
+        n = self._block_number(self.rpc)
+        if n is None and self.rpc != DEFAULT_RPC:
+            log("%s did not answer eth_blockNumber" % self.rpc)
+            log("falling back to %s" % DEFAULT_RPC)
+            self.rpc = DEFAULT_RPC
+            t0 = time.time()
+            n = self._block_number(self.rpc)
+        if n is None:
+            raise Unreachable(
+                "no RPC endpoint answered. Tried %s.\n"
+                "Give one with --rpc, or set ETH_RPC_URL." % self.rpc)
         log("rpc %s is at block %d (%.0f ms)" % (self.rpc, n, 1000 * (time.time() - t0)))
         return n
 
@@ -227,8 +259,21 @@ def main(argv):
     verbose = "-v" in rest
     rest = [a for a in rest if a != "-v"]
 
-    producer = Producer(verbose=verbose)
-    producer.warm()
+    rpc = None
+    if "--rpc" in rest:
+        i = rest.index("--rpc")
+        if i + 1 >= len(rest):
+            print("--rpc needs a URL")
+            return 2
+        rpc = rest[i + 1]
+        del rest[i:i + 2]
+
+    producer = Producer(rpc=rpc, verbose=verbose)
+    try:
+        producer.warm()
+    except Unreachable as e:
+        print("[witnessd] %s" % e)
+        return 1
 
     dev = hidtalk.Device()
     try:

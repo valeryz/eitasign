@@ -60,12 +60,34 @@ typedef enum {
  * Addresses are kept as 20 bytes rather than u256 because that is what a
  * screen shows and what a comparison against the transaction's own fields
  * needs; the engine's own form is recovered where it is needed. */
+/* What a storage slot was shown to BE.
+ *
+ * Not a guess and not a label from the host: the device recomputes the
+ * mapping hash and compares. `SIM_ATTR_BALANCE` means it checked that
+ * keccak256(pad32(who) || pad32(slot_index)) equals the key -- which is what
+ * Solidity's `mapping(address => uint256)` at `slot_index` makes it, so the
+ * slot IS that holder's balance and nothing else can collide with it short of
+ * breaking keccak.
+ *
+ * `SIM_ATTR_NONE` is the ordinary case and the screen shows raw hex for it.
+ * A device that invented an interpretation it could not derive would be doing
+ * the thing this whole project exists not to do. */
+typedef enum {
+    SIM_ATTR_NONE      = 0,
+    SIM_ATTR_BALANCE   = 1,   /* mapping(address=>uint) at slot_index: who */
+    SIM_ATTR_ALLOWANCE = 2,   /* mapping(address=>mapping(address=>uint)): who -> who2 */
+} SimAttr;
+
 typedef struct {
     uint8_t  kind;             /* SimChangeKind */
     uint8_t  account[20];      /* whose state moved */
     u256_t   key;              /* the slot, for STORAGE; zero for BALANCE */
     u256_t   before;
     u256_t   after;
+    uint8_t  attr;             /* SimAttr */
+    uint8_t  who[20];          /* the holder, or the allowance's owner */
+    uint8_t  who2[20];         /* the allowance's spender */
+    uint8_t  slot_index;       /* which declared mapping it is */
 } SimChange;
 
 /* What a confirmation screen is allowed to say about the run.
@@ -88,6 +110,10 @@ typedef struct {
     SimChange changes[SIM_MAX_CHANGES];
     uint32_t  n_changes;
     uint32_t  changes_dropped;   /* more than the screen will carry */
+    /* Non-zero when events were NOT recorded on this build (wit_host.c).
+     * n_logs is then 0 because nothing counted them, not because none fired,
+     * and a screen must not report the first as the second. */
+    uint32_t  logs_unrecorded;
 } SimResult;
 
 /* Run `host_tx` (the exact bytes the host asked to sign) against `bundle`.
@@ -109,7 +135,7 @@ const char *eita_sim_status_str(SimStatus s);
  * paid for that lesson twice (a size_t shifted by 56, and an EvmState pointer
  * field that is 8 bytes wide and 4 bytes used), so the mirror is no longer
  * trusted to be right by inspection. */
-void eita_sim_layout(uint32_t out[6]);
+void eita_sim_layout(uint32_t out[7]);
 enum {
     SIM_LAY_SIZE = 0,        /* sizeof(SimResult) */
     SIM_LAY_OFF_CHANGES,     /* offsetof(SimResult, changes) */
@@ -117,6 +143,7 @@ enum {
     SIM_LAY_OFF_DROPPED,     /* offsetof(SimResult, changes_dropped) */
     SIM_LAY_CHANGE_SIZE,     /* sizeof(SimChange) */
     SIM_LAY_OFF_BEFORE,      /* offsetof(SimChange, before) */
+    SIM_LAY_OFF_ATTR,        /* offsetof(SimChange, attr) */
 };
 
 #endif /* EITA_WIT_SIM_H */
