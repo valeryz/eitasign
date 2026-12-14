@@ -471,6 +471,32 @@ def show_changes(data):
             print("        0x%064x -> 0x%064x" % (before, after))
 
 
+def cmd_link(dev):
+    """How much of a witness the device's serial reader has actually seen.
+
+    The measurement this channel was missing. "The daemon wrote 38866 bytes
+    and the device reported none" has several very different explanations --
+    nothing arrived, one packet arrived, all of it arrived but never made a
+    frame -- and until this existed they were told apart by inference from
+    the host's side, or from a UART log that is silent whenever the app was
+    started from the boot console.
+    """
+    sw, data = dev.exchange(bytes([0xE0, 0xF0, 0x70, 0x00, 0x00]))
+    if sw in (0x6D00, 0x6E00):
+        print("this build does not answer the link query (so: older than "
+              "the one that added it)")
+        return None
+    if sw != 0x9000 or len(data) < 16:
+        print("link query refused: %04x" % sw)
+        return None
+    total, buffered, assembled, want = (
+        int.from_bytes(data[i:i + 4], "big") for i in (0, 4, 8, 12))
+    print("serial in     %d bytes" % total)
+    print("buffered      %d (not yet a whole frame)" % buffered)
+    print("assembled     %d of %d" % (assembled, want))
+    return total, buffered, assembled, want
+
+
 def cmd_build(dev):
     """Which image is on the board.
 
@@ -718,6 +744,8 @@ def main(argv):
             return cmd_verdict(dev)
         elif cmd == "build":
             return 0 if cmd_build(dev) else 1
+        elif cmd == "link":
+            return 0 if cmd_link(dev) else 1
         elif cmd == "simulate":
             return cmd_simulate(dev, rest[0], rest[1] if len(rest) > 1 else None)
         else:

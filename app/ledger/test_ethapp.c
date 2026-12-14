@@ -132,6 +132,22 @@ static int s_witness_chunk(void *ctx, int first, const uint8_t *data, size_t len
 
 /* Answers with a recognisable body so the test can tell a real answer from a
    zeroed buffer. */
+static int s_link_stats(void *ctx, uint8_t *out, size_t cap, size_t *out_len)
+{
+    (void)ctx;
+    if (cap < 16)
+        return -1;
+    /* total 38866, buffered 64, assembled 0, want 38866 -- the shape of the
+       answer, not a real one. */
+    static const uint8_t B[16] = {
+        0x00, 0x00, 0x97, 0xd2,  0x00, 0x00, 0x00, 0x40,
+        0x00, 0x00, 0x00, 0x00,  0x00, 0x00, 0x97, 0xd2,
+    };
+    memcpy(out, B, sizeof B);
+    *out_len = sizeof B;
+    return 0;
+}
+
 static int s_build_marker(void *ctx, uint8_t *out, size_t cap, size_t *out_len) {
     (void)ctx;
     static const char m[] = "deadbeef1234";
@@ -620,6 +636,10 @@ int main(void) {
         CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
         CHECK(sw_of(out, olen) == SW_INS_UNSUPPORTED,
               "and so does the build query, got 0x%04x", sw_of(out, olen));
+        n = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_LINK, NULL, 0);
+        CHECK(ethapp_handle(&sess, &h, apdu, n, out, sizeof out, &olen) == 0, "handled");
+        CHECK(sw_of(out, olen) == SW_INS_UNSUPPORTED,
+              "and so does the link query, got 0x%04x", sw_of(out, olen));
         printf("  ok   0xf0 is unsupported, not undefined, without its hooks\n");
     }
     {
@@ -627,7 +647,29 @@ int main(void) {
         h.witness_chunk = s_witness_chunk;
         h.witness_verdict = s_witness_verdict;
         h.build_marker = s_build_marker;
+        h.link_stats = s_link_stats;
         ethapp_session_init(&sess);
+
+        /* The serial reader's counters, over the wire. A measurement, and
+           read-only: nothing here may start or alter a transfer. */
+        {
+            size_t ln = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_LINK, NULL, 0);
+            CHECK(ethapp_handle(&sess, &h, apdu, ln, out, sizeof out, &olen) == 0, "handled");
+            CHECK(sw_of(out, olen) == SW_OK, "the link query answers, got 0x%04x",
+                  sw_of(out, olen));
+            CHECK(olen == 18, "four big-endian u32s and a status, got %zu", olen);
+            CHECK(((unsigned)out[0] << 24 | (unsigned)out[1] << 16
+                   | (unsigned)out[2] << 8 | out[3]) == 38866u,
+                  "with the total first");
+            /* A query that carries a payload is refused rather than ignored:
+               it is not the instruction this is. */
+            ln = build(apdu, ETHAPP_INS_WITNESS, ETHAPP_P1_LINK, TX, 4);
+            CHECK(ethapp_handle(&sess, &h, apdu, ln, out, sizeof out, &olen) == 0, "handled");
+            CHECK(sw_of(out, olen) == SW_WRONG_LENGTH,
+                  "a link query with a payload is refused, got 0x%04x",
+                  sw_of(out, olen));
+            printf("  ok   the serial counters are readable over HID\n");
+        }
 
         /* Which image is on the board, asked over the wire. The log is not
            always readable, and a diagnosis aimed at the wrong build is worse

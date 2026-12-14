@@ -29,6 +29,7 @@ struct EthHooks {
                                         *const u32, u32) -> i32,
     witness_chunk: extern "C" fn(*mut c_void, i32, *const u8, usize) -> i32,
     build_marker: extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> i32,
+    link_stats: extern "C" fn(*mut c_void, *mut u8, usize, *mut usize) -> i32,
     witness_verdict: extern "C" fn(*mut c_void, u8, *mut u8, usize, *mut usize) -> i32,
     witness_announce: extern "C" fn(*mut c_void),
     witness_wanted: extern "C" fn(*mut c_void, *const u8, usize) -> i32,
@@ -890,6 +891,40 @@ extern "C" fn hook_build_marker(_ctx: *mut c_void, out: *mut u8, cap: usize,
     0
 }
 
+/// What the serial reader has seen, from 0xf0 with P1=LINK.
+///
+/// Four big-endian u32s: total bytes in, bytes buffered without yet making a
+/// frame, bundle bytes assembled, bundle bytes expected. A measurement, not a
+/// control -- nothing here can start, stop or alter a transfer.
+///
+/// It exists because inferring what arrived from what was sent cost three
+/// evenings. "The daemon wrote 38866 bytes and the device says it got none"
+/// is one question; "the device received 64 and buffered 64" and "the device
+/// received 38866 and buffered 38858" are different answers to it, and the
+/// log that would have distinguished them is silent whenever the app was
+/// started from the boot console.
+extern "C" fn hook_link_stats(ctx: *mut c_void, out: *mut u8, cap: usize,
+                              len: *mut usize) -> i32 {
+    if cap < 16 {
+        return -1;
+    }
+    let c = unsafe { &mut *(ctx as *mut Ctx) };
+    let (total, buffered, assembled, want) = match &c.wit_serial {
+        Some(l) => l.counters(),
+        None => (0, 0, 0, 0),
+    };
+    let mut b = [0u8; 16];
+    b[0..4].copy_from_slice(&total.to_be_bytes());
+    b[4..8].copy_from_slice(&buffered.to_be_bytes());
+    b[8..12].copy_from_slice(&assembled.to_be_bytes());
+    b[12..16].copy_from_slice(&want.to_be_bytes());
+    unsafe {
+        core::ptr::copy_nonoverlapping(b.as_ptr(), out, 16);
+        *len = 16;
+    }
+    0
+}
+
 /// What the last simulation decided, from 0xf0 with P1=VERDICT.
 ///
 /// Read-only and side-effect free: it reports a decision the device has
@@ -1175,6 +1210,7 @@ pub fn serve(seed: wallet::Seed, panel: PanelLink,
         confirm_typed_hashes: hook_confirm_typed_hashes,
         witness_chunk: hook_witness_chunk,
         build_marker: hook_build_marker,
+        link_stats: hook_link_stats,
         witness_verdict: hook_witness_verdict,
         witness_announce: hook_witness_announce,
         witness_wanted: hook_witness_wanted,

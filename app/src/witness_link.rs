@@ -116,6 +116,34 @@ pub struct WitnessLink {
     /// means never. Shared with the reader thread.
     last_hello: Arc<AtomicU32>,
     born: Instant,
+    stats: Arc<LinkStats>,
+}
+
+/// What the reader has seen, readable from another thread.
+///
+/// Not a convenience. Three evenings of this channel went into guessing what
+/// the device received from what the daemon sent, with the UART log silent
+/// whenever the app was started from the boot console -- which is to say
+/// exactly when it mattered. These counters answer "how much arrived" over
+/// HID, on demand, from the host that is already talking to the device.
+#[derive(Default)]
+pub struct LinkStats {
+    /// Every byte the serial has handed up, since the link was made.
+    pub total: AtomicU32,
+    /// Bytes sitting in the reassembly buffer, not yet a frame.
+    pub buffered: AtomicU32,
+    /// Bytes of the bundle assembled so far, and how many are expected.
+    pub assembled: AtomicU32,
+    pub want: AtomicU32,
+}
+
+impl LinkStats {
+    fn store_total(&self, total: usize, buffered: usize, assembled: usize, want: usize) {
+        self.total.store(total as u32, Ordering::Relaxed);
+        self.buffered.store(buffered as u32, Ordering::Relaxed);
+        self.assembled.store(assembled as u32, Ordering::Relaxed);
+        self.want.store(want as u32, Ordering::Relaxed);
+    }
 }
 
 impl WitnessLink {
@@ -126,7 +154,10 @@ impl WitnessLink {
         let last_hello = Arc::new(AtomicU32::new(0));
         let born = Instant::now();
         let hb = last_hello.clone();
+        let stats = Arc::new(LinkStats::default());
+        let stats_r = stats.clone();
         std::thread::spawn(move || {
+            let stats = stats_r;
             let usb = usb_bao1x::UsbHid::new();
             let mut hello = Vec::new();
             hello.extend_from_slice(MAGIC_HERE);
@@ -148,12 +179,16 @@ impl WitnessLink {
             // `want == 0` means no transfer is in progress.
             let mut asm: Vec<u8> = Vec::new();
             let mut want: usize = 0;
+            // When the buffer first held an incomplete frame, so one that
+            // never completes can be stepped over rather than waited on.
+            let mut stuck_since: Option<Instant> = None;
             loop {
                 let chunk = usb.serial_wait_binary();
                 if chunk.is_empty() {
                     continue;
                 }
                 total += chunk.len();
+                stats.store_total(total, acc.len(), asm.len(), want);
                 acc.extend_from_slice(&chunk);
                 if total >= reported + 8192 {
                     reported = total;
@@ -208,6 +243,39 @@ impl WitnessLink {
                         }
                     }
                 }
+                // An incomplete frame must not be able to wedge the channel.
+                //
+                // A header whose length is plausible but wrong -- a chunk
+                // that arrived in pieces because the far side wrote more
+                // than one packet, say -- makes `take_frame` wait for bytes
+                // that are not coming, and EVERY heartbeat after it queues up
+                // behind that frame where nothing can see it. The device
+                // then looks dead to a daemon and refuses to ask for a
+                // witness at all, because it has not heard a heartbeat.
+                //
+                // A real frame completes in milliseconds. One that has not
+                // completed in seconds is not slow, it is wrong: step past
+                // its magic and let the resynchroniser find the next.
+                if acc.len() >= 8 {
+                    match stuck_since {
+                        None => stuck_since = Some(Instant::now()),
+                        Some(t) if t.elapsed().as_millis() >= 3000 => {
+                            log::warn!("witness: {} bytes have not completed a frame \
+                                        in 3 s; resynchronising", acc.len());
+                            acc.drain(..4);
+                            stuck_since = None;
+                            while let Some(frame) = take_frame(&mut acc) {
+                                if let Frame::Hello = frame {
+                                    hb.store(born.elapsed().as_millis() as u32 + 1,
+                                             Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                } else {
+                    stuck_since = None;
+                }
                 // A stream that never produces a frame must not grow without
                 // bound: a header plus the biggest payload is all that can
                 // ever be useful.
@@ -219,7 +287,15 @@ impl WitnessLink {
                 }
             }
         });
-        WitnessLink { rx, last_hello, born }
+        WitnessLink { rx, last_hello, born, stats }
+    }
+
+    /// `(total, buffered, assembled, want)` as the reader last saw them.
+    pub fn counters(&self) -> (u32, u32, u32, u32) {
+        (self.stats.total.load(Ordering::Relaxed),
+         self.stats.buffered.load(Ordering::Relaxed),
+         self.stats.assembled.load(Ordering::Relaxed),
+         self.stats.want.load(Ordering::Relaxed))
     }
 
     /// Has a daemon said it is listening, recently enough to be worth waiting

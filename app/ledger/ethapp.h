@@ -84,6 +84,12 @@
  * while reasoning about why it misbehaved. A device that cannot be asked what
  * it is forces every answer to be inferred. */
 #define ETHAPP_P1_BUILD     0x60
+/* What the serial side-channel's reader has seen: four big-endian u32s --
+ * bytes in total, bytes buffered but not yet a frame, bundle bytes
+ * assembled, bundle bytes expected. Read-only, and a measurement rather
+ * than a control: three evenings of this channel went into inferring what
+ * the device received from what the host sent. */
+#define ETHAPP_P1_LINK      0x70
 /* Bytes of the verdict per page. One HID report carries 57 in its first
    frame; 48 leaves room and keeps the arithmetic obvious. */
 #define ETHAPP_VERDICT_PAGE 48
@@ -202,6 +208,9 @@ typedef struct {
     /* The build marker, ASCII, no terminator. Optional: NULL means the host
      * is told the instruction is unsupported, which is the honest answer. */
     int (*build_marker)(void *ctx, uint8_t *out, size_t cap, size_t *out_len);
+    /* Optional, like the rest: null means the host is told the instruction
+     * is unsupported rather than given a made-up answer. */
+    int (*link_stats)(void *ctx, uint8_t *out, size_t cap, size_t *out_len);
     int (*witness_verdict)(void *ctx, uint8_t page, uint8_t *out, size_t cap,
                            size_t *len);
 

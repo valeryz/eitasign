@@ -288,6 +288,14 @@ MAGIC_REQ = b"EWQ1"      # device -> us: here is a transaction, send a witness
 MAGIC_START = b"EWS1"    # us -> device: a witness of this many bytes follows
 MAGIC_CHUNK = b"EWC1"    # us -> device: one piece of it
 MAGIC_ACK = b"EWA1"      # device -> us: how many bundle bytes it holds
+
+# Bytes of bundle per chunk. A chunk must fit in ONE USB packet: the service
+# loses anything behind the first, so a frame split across packets arrives in
+# pieces and never completes. The device's SERIAL_MAX_PACKET_SIZE is 512, but
+# that is its buffer, not the endpoint's wMaxPacketSize -- at full speed a
+# bulk endpoint is 64. Overridable with --chunk so the ceiling can be
+# measured rather than assumed.
+CHUNK = 48
 MAGIC_HELLO = b"EWH1"    # us -> device: somebody is listening
 MAGIC_HERE = b"EWD1"     # device -> us: the device is listening
 
@@ -403,7 +411,7 @@ def take_ack(acc):
         del acc[:at + 12]
 
 
-def send_bundle(fd, bundle, chunk=480, timeout=2.0, log=None):
+def send_bundle(fd, bundle, chunk=CHUNK, timeout=2.0, log=None):
     """Send a witness one acknowledged chunk at a time.
 
     Chunking is not pacing, and pacing is not enough. This channel loses data
@@ -619,6 +627,15 @@ def main(argv):
             print("--rpc needs a URL")
             return 2
         rpc = rest[i + 1]
+        del rest[i:i + 2]
+
+    global CHUNK
+    if "--chunk" in rest:
+        i = rest.index("--chunk")
+        if i + 1 >= len(rest):
+            print("--chunk needs a size in bytes")
+            return 2
+        CHUNK = int(rest[i + 1])
         del rest[i:i + 2]
 
     producer = Producer(rpc=rpc, verbose=verbose)
