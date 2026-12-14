@@ -1,0 +1,70 @@
+# qemu/Makefile — run the simulation at the DEVICE'S WIDTH.
+#
+# `app/host` proves the logic on a laptop, where a pointer is eight bytes and
+# EITA_PTR's union is exactly as wide. The device is ILP32: the field stays
+# eight bytes and the pointer becomes four. Two bugs this tree has already
+# paid for were of that kind -- put_long_len's shift, and whatever is killing
+# on-device simulation -- and neither was visible to any host test. This is
+# the harness that can see them.
+#
+# What it cannot see: the bao1x core traps misaligned loads and stores and
+# QEMU does not. An alignment fault passes here and faults there.
+
+EVM   ?= ../eita-evm/c
+LEANC ?= ../eita-evm/lean/c
+HOST  ?= ../app/host
+WAL   ?= ../app/wallet
+
+RVCC  ?= riscv64-elf-gcc
+# (not CC: make defines that one itself, so ?= would silently keep `cc`)
+OBJCOPY ?= riscv64-elf-objcopy
+SIZE  ?= riscv64-elf-size
+QEMU  ?= qemu-system-riscv32
+
+# -ffreestanding because there is no libc; EITA_RV32 selects the ILP32
+# EvmState, which is the whole point of running this at all.
+CFLAGS := -march=rv32imac_zicsr -mabi=ilp32 -O2 -g -std=c11 \
+          -ffreestanding -fno-builtin -Wall -Wextra -Wno-unused-function \
+          -DEITA_RV32 -DEITA_NO_LEAN_WRAPPER -DEITA_SIM_TRACE \
+          -I$(HOST) -I$(WAL) -I$(EVM) -I$(EVM)/rv32/include -I$(LEANC)
+
+LDFLAGS := -nostdlib -nostartfiles -T virt.ld -Wl,--gc-sections
+
+SRC := sim_rv32.c runtime.c bundle.c \
+       $(HOST)/wit_sim.c $(HOST)/wit_host.c $(HOST)/wit_create.c \
+       $(HOST)/witness.c $(HOST)/wit_verify.c $(HOST)/wit_mpt.c \
+       $(HOST)/wit_tx.c $(WAL)/txdecode.c \
+       $(EVM)/storage_host.c $(EVM)/tx_state.c $(EVM)/world_slots.c \
+       $(EVM)/generated/storage_effect.c $(EVM)/generated/host.c \
+       $(EVM)/generated/sstore_gas.c $(EVM)/eita_compute.c \
+       $(LEANC)/keccak.c
+ASM := start.S $(EVM)/handlers-rv32.S
+
+BUILD := build
+ELF   := $(BUILD)/sim_rv32.elf
+
+.PHONY: run clean size
+run: $(ELF)
+	@echo "--- qemu-system-riscv32, machine virt ---"
+	@rm -f $(BUILD)/serial.txt
+	@-$(QEMU) -machine virt -display none -bios none -kernel $(ELF) \
+	  -no-reboot -serial file:$(BUILD)/serial.txt < /dev/null >/dev/null 2>&1
+	@cat $(BUILD)/serial.txt
+	@grep -q '^PASS' $(BUILD)/serial.txt
+
+$(ELF): $(SRC) $(ASM) virt.ld | $(BUILD)
+	$(RVCC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRC) $(ASM) -lgcc
+	@$(SIZE) $@
+
+# The bundle is generated, so regenerate it when the sample moves.
+bundle.c: ../samples/safe_getthreshold.wit
+	python3 -I gen_bundle.py $< $@
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+size: $(ELF)
+	$(SIZE) -A $(ELF) | grep -E '^\.(text|rodata|data|bss)|Total'
+
+clean:
+	rm -rf $(BUILD)

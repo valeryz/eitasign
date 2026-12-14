@@ -10,6 +10,19 @@
 
 /* The engine, from handlers-rv32.S / the generated handlers. */
 void eita_run(EvmState *state);
+
+/* Stage tracing, off unless -DEITA_SIM_TRACE.
+ *
+ * The firmware cannot carry printf, and when simulation stopped answering on
+ * the board there was no way to ask how far it had got. Under the rv32
+ * harness there is. Each stage prints before it runs, so the LAST line
+ * printed names the stage that did not finish. */
+#ifdef EITA_SIM_TRACE
+int printf(const char *fmt, ...);
+#define SIM_TRACE(...) printf(__VA_ARGS__)
+#else
+#define SIM_TRACE(...) ((void)0)
+#endif
 void eita_set_fork(uint64_t ord);
 
 /* ---- the arena ---------------------------------------------------------
@@ -92,6 +105,7 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     SimRig *R = &g_rig;
     memset(out, 0, sizeof *out);
 
+    SIM_TRACE("[sim] 1 open and verify the bundle\n");
     /* 1. structure, then cryptography. */
     memset(&R->b, 0, sizeof R->b);
     WitStatus st = wit_open(&R->b, bundle, bundle_len);
@@ -99,6 +113,7 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     st = wit_verify(&R->b);
     if (st != WIT_OK) { out->wit_status = st; return SIM_E_UNVERIFIED; }
 
+    SIM_TRACE("[sim] 2 cross-check the transaction\n");
     /* 2. the bundle must be about the transaction being signed. Byte
      *    equality, not field equality: two encodings that decode alike can
      *    still hash differently, and the hash is what gets signed. */
@@ -109,6 +124,7 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     if (btx_len != host_tx_len || memcmp(btx, host_tx, btx_len) != 0)
         return SIM_E_TX_MISMATCH;
 
+    SIM_TRACE("[sim] 3 decode the fields\n");
     /* 3. the fields, from the decoder that proves its reading by re-encoding. */
     EitaTxView view;
     WitTx tx;
@@ -116,6 +132,7 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     if (dec != TXDEC_OK) { out->tx_status = dec; return SIM_E_TX_UNREADABLE; }
     if (!tx.has_to) return SIM_E_NO_ACCOUNT;   /* creations are not evaluated */
 
+    SIM_TRACE("[sim] 4 set up the rig\n");
     /* 4. the rig. */
     if (R->ws) { eita_ws_free(R->ws); R->ws = NULL; }
     memset(&R->ts, 0, sizeof R->ts);
@@ -152,6 +169,7 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     R->top.jumpdests = R->tjd;
     R->top.jumpdests_cap = FRAME_CODE;
 
+    SIM_TRACE("[sim] 5 bind the top frame and run\n");
     /* 5. the top frame: the recipient's code, run with the transaction's
      *    calldata. The code comes from the bundle and the jumpdest map is
      *    DERIVED from it here — never taken from a producer, which could
@@ -178,8 +196,12 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     s->gasprice = tx.max_fee;
 
     wit_host_bind_frame(&R->H, s);
+    SIM_TRACE("[sim] 5b eita_run, code %u bytes, gas %u\n",
+              (unsigned)s->code_size, (unsigned)tx.gas_limit);
     eita_run(s);
+    SIM_TRACE("[sim] 5c eita_run returned\n");
 
+    SIM_TRACE("[sim] 6 read the outcome\n");
     /* 6. what may be said about it. A refusal is NOT a revert: a revert is an
      *    outcome the chain would also produce, a refusal means we do not know
      *    what the transaction does — and the screen must not confuse them. */
