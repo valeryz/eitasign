@@ -37,12 +37,16 @@ Then it executes the real contract bytecode on its own core and draws what
 happened, before you press anything. Four, run this week, each checked against
 the same engine on a laptop:
 
-| transaction | the screen | gas |
-|---|---|---|
-| `setApprovalForAll` on a Uniswap V3 Positions contract | `you allow ALL to 0xc4c5…c815  ON` | 24,802 |
-| 0.01 ETH to a Safe | two balances moving, one down, one up | 6,320 |
-| `deposit()` on WETH | `balanceOf[0x401d…8921] 0 → 5000000000000000` | 23,974 |
-| an ERC-20 transfer for more than the balance | **REVERTED** — nothing moves | 14,580 |
+**`setApprovalForAll` on a Uniswap V3 Positions contract.** The screen read
+`you allow ALL to 0xc4c5…c815  ON`. 24,802 gas, one storage slot written.
+
+**0.01 ETH to a Safe.** Two balances moving — mine down, the Safe's up. 6,320 gas.
+
+**`deposit()` on WETH.** Three changes, the third being
+`balanceOf[0x401d…8921]  0 → 5000000000000000`. 23,974 gas.
+
+**An ERC-20 transfer for more than the balance.** `REVERTED`, nothing moves,
+14,580 gas.
 
 The last row is the point as much as the first. The device knew the transfer
 would fail *before* any gas was spent, by running it. A wallet that only decodes
