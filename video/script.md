@@ -55,6 +55,26 @@ arrow to advance, or load `explainer.html?auto` and let it run.
 | 2:22 | Explainer **9** (close) | "A six-hundred-and-twenty-six-byte transaction decodes on the device. Thirty-seven kilobytes of witness verified before a single opcode runs. It's all open." |
 | 2:40 | **Shot E** under the URL, fade | — |
 
+## What was filmed, and what the device said
+
+Every one of these was checked against the host simulator at the time, so the
+figures on screen can be quoted. `tools/checksig.py` recovers the signer of
+the approval take independently, with its own secp256k1.
+
+| take | the screen | device = host |
+|---|---|---|
+| idle | `EITASIGN` + what it does | — |
+| NFT approval | `you allow ALL to 0xc4c5…c815  ON` | gas 24,802 |
+| Safe transfer | two balances moving, yours down and the Safe's up | gas 6,320 |
+| WETH deposit | three changes, including `balanceOf[0x401d…8921] 0 → 5000000000000000` | gas 23,974 |
+| failing transfer | **REVERTED**, `changes 0`, rejected on camera | gas 14,580 |
+
+Those four are approval, transfer, DeFi and refusal — the kinds of thing a
+person actually signs. The WETH one is the best single frame for explaining
+what clear signing *is*: nothing in the transaction says `balanceOf`, it says
+`d0e30db0`, and the device worked out that slot `keccak(addr ‖ 3)` is your
+token balance by executing the contract.
+
 ## The rig for shots B, C and D
 
 These three are one take of one transaction: the device decodes it (B), shows
