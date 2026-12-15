@@ -21,6 +21,30 @@ without it "the device simulated this" rests on a photograph.
 hex: it builds a witness for a transaction that does not have one yet, by
 asking an RPC. Use it for something new, not for the prepared examples.
 
+## The reverting example goes over HID, not the daemon
+
+`witnessd --prewarm` cannot build a bundle for a transaction that reverts:
+
+    REFUSED: the simulated call failed ('execution reverted: ERC20: transfer
+    amount exceeds balance'), so the node's gas figure is the gas the FAILURE
+    used; pass --gas to say what the transaction should carry
+
+That is the producer being careful rather than failing. `eth_estimateGas` on a
+reverting call reports what the revert consumed, and adopting that as the
+transaction's gas limit would build a witness for a transaction nobody asked
+to sign. So for `erc20-transfer-that-fails`, push the saved bundle instead:
+
+    python3 -I tools/hidtalk.py simulate samples/erc20-transfer-that-fails.wit
+
+Same bytes, same screen; only the delivery differs.
+
+## Consecutive confirmations
+
+Until `e8f7bfab` only the FIRST simulation after boot was right — see
+`app/host/test_sim_reuse.c`. If you are ever reading a verdict that looks
+wrong, check `hidtalk build` against the marker that carries the fix before
+suspecting anything else.
+
 ## The nine
 
 Run `python3 -I samples/make_examples.py --recipes` for the current list. It
