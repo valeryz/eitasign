@@ -213,7 +213,7 @@ fn serve_host() {
         }
     };
 
-    let panel = match panel::PanelLink::spawn() {
+    let mut panel = match panel::PanelLink::spawn() {
         Ok(p) => p,
         Err(e) => {
             // No screen means no informed consent, and signing without it is
@@ -222,6 +222,12 @@ fn serve_host() {
             return;
         }
     };
+
+    // Clear the stale image before anything else can be mistaken for news.
+    // The panel keeps its last picture with the power off, so until this runs
+    // the board is displaying the outcome of a transaction nobody is looking
+    // at any more.
+    panel.show_splash(wallet::DEV_KEY);
 
     let buttons = match buttons::start() {
         Ok(rx) => rx,

@@ -31,7 +31,8 @@
 #![cfg_attr(not(feature = "std"), no_std)]
 
 use embedded_graphics::{
-    mono_font::{ascii::FONT_6X10, ascii::FONT_8X13_BOLD, ascii::FONT_9X15_BOLD, MonoTextStyle},
+    mono_font::{ascii::FONT_6X10, ascii::FONT_8X13_BOLD, ascii::FONT_9X15_BOLD,
+               ascii::FONT_9X18_BOLD, MonoTextStyle},
     pixelcolor::{Gray2, GrayColor},
     prelude::*,
     primitives::{Line, PrimitiveStyle, Rectangle},
@@ -463,6 +464,94 @@ impl Outcome {
 /// A confirmation device has to close the loop: the person pressed something
 /// and the screen must say what it did, or the only feedback is whether money
 /// moved. Deliberately plain and large — read at a glance, not studied.
+/// The name, letter-spaced to span the panel.
+///
+/// The largest face available here is 9x18. Set as a plain word, `EITASIGN`
+/// occupies 72 of 280 px and reads as a label; spending the width on tracking
+/// makes it read as a title without needing a bigger font.
+fn letter_spaced<D>(d: &mut D, text: &str, y: i32, pitch: i32,
+                    style: MonoTextStyle<'_, Gray2>) -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    let n = text.chars().count() as i32;
+    let glyph = style.font.character_size.width as i32;
+    let mut x = (WIDTH as i32 - ((n - 1) * pitch + glyph)) / 2;
+    let mut buf = [0u8; 4];
+    for c in text.chars() {
+        Text::with_baseline(c.encode_utf8(&mut buf), Point::new(x, y), style, Baseline::Top)
+            .draw(d)?;
+        x += pitch;
+    }
+    Ok(())
+}
+
+/// What the device shows when it is idle: its name, and what it claims to do.
+///
+/// Drawn at startup for a reason that is not only cosmetic. E-paper holds its
+/// last image through a power cycle, so without this the board comes up still
+/// showing the outcome of whatever it was last asked to sign — "The device has
+/// signed it", over a transaction from days ago. A stale screen on a signing
+/// device is not neutral: it is a sentence about a transaction, sitting above
+/// buttons, with nothing to say it is out of date.
+///
+/// So this screen is also the device saying it is idle, and the claims on it
+/// are kept to ones the firmware actually makes good on elsewhere.
+pub fn draw_splash<D>(d: &mut D, dev_key: bool) -> Result<(), D::Error>
+where
+    D: DrawTarget<Color = Gray2>,
+{
+    d.clear(white())?;
+
+    Rectangle::new(Point::new(0, 0), Size::new(WIDTH, 58))
+        .into_styled(PrimitiveStyle::with_fill(black()))
+        .draw(d)?;
+    letter_spaced(d, "EITASIGN", 20, 29, MonoTextStyle::new(&FONT_9X18_BOLD, white()))?;
+
+    let mut y = 58 + 26;
+    for line in ["Clear signing your", "transactions with",
+                 "on-device EVM", "simulation"] {
+        Text::with_baseline(line, Point::new(MARGIN, y),
+                            MonoTextStyle::new(&FONT_9X15_BOLD, black()), Baseline::Top)
+            .draw(d)?;
+        y += 19;
+    }
+
+    y = rule(d, y + 12)?;
+    y += 8;
+    for line in [
+        "The host sends the state this",
+        "transaction touches. The device proves",
+        "every byte of it back to a block hash,",
+        "then runs the contract's own bytecode",
+        "on its own core, and shows what it does.",
+    ] {
+        y = label_line(d, y, line)?;
+    }
+
+    // The claims sit at the foot rather than flowing on from the paragraph.
+    // Three blocks with air between them read as a title card; the same text
+    // stacked at the top leaves a third of the panel blank and reads as a
+    // screen that failed to finish drawing.
+    let mut y = rule(d, HEIGHT as i32 - 118)?;
+    y += 8;
+    for line in [
+        "- decoded here, then re-encoded and",
+        "  checked against the host's bytes",
+        "- executed here, against proved state",
+        "- the signing key never leaves the chip",
+    ] {
+        y = label_line(d, y, line)?;
+    }
+    let _ = y;
+
+    if dev_key {
+        label_line(d, HEIGHT as i32 - 30, "Developer keystore - not for real value.")?;
+    }
+    band(d, HEIGHT as i32 - 16, 16, "WAITING FOR A HOST")?;
+    Ok(())
+}
+
 pub fn draw_outcome<D>(d: &mut D, outcome: Outcome, detail: &str) -> Result<(), D::Error>
 where
     D: DrawTarget<Color = Gray2>,

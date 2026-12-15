@@ -6,7 +6,8 @@
 //! warning band that does not stand out, an address that wraps mid-digit —
 //! are obvious in an image and invisible in an assertion.
 
-use eita_screens::{host::Canvas, model::*, draw_confirm, draw_safe_tx, draw_typed_hashes, HEIGHT, WIDTH};
+use eita_screens::{host::Canvas, model::*, draw_confirm, draw_safe_tx, draw_splash,
+                   draw_typed_hashes, HEIGHT, WIDTH};
 
 fn write(dir: &str, name: &str, tx: &TxSummary, dev_key: bool) {
     let mut c = Canvas::new(WIDTH, HEIGHT);
@@ -27,6 +28,14 @@ fn write_safe(dir: &str, name: &str, tx: &SafeTxSummary, dev_key: bool) {
 fn main() {
     let dir = std::env::args().nth(1).unwrap_or_else(|| "/tmp/screens".into());
     std::fs::create_dir_all(&dir).expect("mkdir");
+
+    {
+        let mut c = Canvas::new(WIDTH, HEIGHT);
+        draw_splash(&mut c, true).unwrap();
+        let path = format!("{dir}/0-splash.pgm");
+        std::fs::write(&path, c.to_pgm()).expect("write pgm");
+        println!("{path}  ({} px inked)", c.inked());
+    }
 
     // The transfer this device actually signed on Sepolia, nonce 2.
     write(&dir, "00-transfer-proved", &TxSummary {

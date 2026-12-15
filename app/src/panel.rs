@@ -310,6 +310,15 @@ impl PanelLink {
         self.draw(true, |f| { let _ = eita_screens::draw_blind_tx(f, hash, byte_len, dev_key); });
     }
 
+    /// The idle screen: the device's name and what it claims to do.
+    ///
+    /// Drawn once at startup. E-paper holds its last image through a power
+    /// cycle, so without this the board wakes still showing the outcome of
+    /// whatever it last signed, with nothing on it to say the sentence is old.
+    pub fn show_splash(&mut self, dev_key: bool) {
+        self.draw(true, |f| { let _ = eita_screens::draw_splash(f, dev_key); });
+    }
+
     /// Draw the outcome of a decision.
     pub fn show_outcome(&mut self, outcome: eita_screens::Outcome, detail: &str) {
         self.draw(true, |f| { let _ = eita_screens::draw_outcome(f, outcome, detail); });
