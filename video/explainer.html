@@ -256,21 +256,29 @@ p strong{color:var(--ink);font-weight:600}
         <div class="slab"><span class="what">Generated C</span><span class="how">handlers emitted from the spec</span></div>
         <div class="slab"><span class="what">RV32IMAC</span><span class="how">runs on the wallet, 2 MiB SRAM</span></div>
       </div>
-      <div class="col" style="display:grid;place-items:center">
-        <div class="panel">
-          <div class="bezel"></div>
-          <div class="panel-title">Execution trace</div>
-          <dl>
-            <div class="row"><dt>Proxy</dt><dd>0x14f2982d…</dd></div>
-            <div class="row"><dt>&#8627; DELEGATECALL</dt><dd>22 KB singleton</dd></div>
-            <div class="row"><dt>SLOAD</dt><dd>2</dd></div>
-            <div class="row"><dt>Depth</dt><dd>1</dd></div>
-            <div class="row"><dt>Gas used</dt><dd>7,224</dd></div>
-          </dl>
-        </div>
+      <div class="col">
+        <div class="kicker" style="margin-bottom:10px">One opcode, lowered</div>
+        <p style="font-size:23px;margin:0 0 14px"><span class="mono">ISZERO</span> &mdash; pop a
+        256-bit word, push 1 if it is zero.</p>
+<pre class="code"><i>eita_handler_iszero:</i>
+    <i>&#8230;</i>
+    or   t2, a0, a2
+    or   t3, a1, a3
+    or   t4, a4, a6
+    or   t5, a5, a7
+    or   t2, t2, t4
+    or   t3, t3, t5
+    li   s7, 0
+    bnez t3, .Lne308
+    bne  t2, s7, .Lne308
+    li   a0, 1</pre>
+        <p style="font-size:20px;color:var(--ink-mid);margin-top:16px;max-width:40ch">A
+        256-bit word is eight registers on a 32-bit chip, so &ldquo;is it zero&rdquo; becomes
+        six ORs and a branch. One line of meaning, eighteen of machine. Then do it 149 more
+        times.</p>
       </div>
     </div>
-    <div class="foot"><span>The same engine, the same answers, on a 350 MHz core.</span><span class="n">04</span></div>
+    <div class="foot"><span>Lowering: from what an opcode means to how this chip does it.</span><span class="n">04</span></div>
   </section>
 
   <!-- 6 ------------------------------------------------------------------ -->
