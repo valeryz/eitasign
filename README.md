@@ -4,15 +4,31 @@ A hardware wallet that does not ask you to trust a decoded summary of a transact
 **executes** the transaction against a supplied witness and shows you the effect it
 actually has on chain state, then signs.
 
-Where that stands today, exactly: the EVM runs on the chip (the engine self-test executes
-real bytecode there on every boot), a 626-byte transaction is decoded and displayed on the
-device, and the full simulation — proofs verified, code executed, answer matching
-`eth_call` byte for byte — runs in the firmware's own C, but **on a laptop rather than on
-the board**. Carrying a witness to the device works; executing it there still crashes the
-application, and [`docs/trusted-surface.md`](docs/trusted-surface.md) says what has been
-ruled out and what is suspected. Until that is fixed, a contract call on the device shows
-its decoded fields and says the effect is unexamined, which is what a wallet should say
-when it does not know.
+Where that stands today, exactly: **it runs on the board.** The device takes a witness
+bundle, verifies every account and storage proof back to a block hash it checks itself,
+executes the contract's real bytecode on its own RISC-V core, and draws the effect before
+you press anything. These were photographed off the panel and each figure checked against
+the host simulator at the time:
+
+| transaction | what the screen said | device = host |
+|---|---|---|
+| `setApprovalForAll` on a Uniswap V3 Positions contract | `you allow ALL to 0xc4c5…c815  ON` | gas 24,802 |
+| 0.01 ETH to a Safe | two balances moving, one down and one up | gas 6,320 |
+| `deposit()` on WETH | three changes, including `balanceOf[0x401d…8921] 0 → 5000000000000000` | gas 23,974 |
+| an ERC-20 transfer for more than the balance | **REVERTED**, nothing moves | gas 14,580 |
+
+The last row is the point as much as the first: the device knew the transaction would fail
+before any gas was spent, by running it. The third is the clearest picture of what clear
+signing *is* — nothing in those bytes says `balanceOf`, they say `d0e30db0`, and the device
+worked out that slot `keccak(addr ‖ 3)` is a token balance by executing the contract that
+owns it.
+
+What it does **not** yet do is in [`docs/trusted-surface.md`](docs/trusted-surface.md),
+and the short version is on the front page here rather than buried: EIP-712 typed data is
+shown as hashes, not fields, so signing *from* a Safe is not clear-signed; the event count
+on the device reads zero where the host counts one (`log_n` argument marshalling on rv32 —
+gas, storage, calls and every balance change agree); and the keystore is in developer
+mode, so the key on these boards must not hold value.
 
 The engine is [eita-evm](https://github.com/valeryz/eita-evm) — an EVM specified in Lean 4
 with native handlers emitted from the spec — pinned here as a submodule.
