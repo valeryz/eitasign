@@ -322,21 +322,21 @@ p strong{color:var(--ink);font-weight:600}
 
   <!-- 8 ------------------------------------------------------------------ -->
   <section class="scene">
-    <div class="kicker">What is proved, and what is not</div>
-    <h2>The honest version.</h2>
+    <div class="kicker">Status</div>
+    <h2>What we checked, and what we didn't.</h2>
     <div class="split" style="margin-top:30px">
       <div class="col">
-        <div class="tick"><b>&#10003;</b><span><strong>Proved in Lean.</strong> The EVM semantics the handlers are generated from.</span></div>
-        <div class="tick"><b>&#10003;</b><span><strong>Checked on device.</strong> Merkle proofs to a block hash; the re-encode of every decoded transaction.</span></div>
-        <div class="tick"><b>&#10003;</b><span><strong>Agrees with consensus.</strong> Execution output equals <span class="mono">eth_call</span>, byte for byte.</span></div>
+        <div class="tick"><b>&#10003;</b><span><strong>Proved in Lean 4.</strong> The EVM semantics the handlers are generated from.</span></div>
+        <div class="tick"><b>&#10003;</b><span><strong>Checked on the device.</strong> Every Merkle proof, and every transaction re-encoded and compared byte for byte.</span></div>
+        <div class="tick"><b>&#10003;</b><span><strong>Matches the chain.</strong> Same answer as <span class="mono">eth_call</span>, to the gas unit.</span></div>
       </div>
       <div class="col">
-        <div class="tick"><b>&#8212;</b><span><strong>Trusted, not proved.</strong> secp256k1, the hand-written SHA-512 and BIP-32, held only to published vectors.</span></div>
-        <div class="tick"><b>&#8212;</b><span><strong>Not hardened.</strong> The keystore is in developer mode, so this key must not hold value.</span></div>
-        <div class="tick"><b>&#8212;</b><span><strong>Not yet proved.</strong> That the compiled RISC-V refines the Lean spec.</span></div>
+        <div class="tick"><b>&#8212;</b><span><strong>No proof the compiler got it right.</strong> That the generated RISC-V matches the Lean spec is untested ground.</span></div>
+        <div class="tick"><b>&#8212;</b><span><strong>Hand-written crypto.</strong> secp256k1, SHA-512 and BIP-32 are only held to published test vectors.</span></div>
+        <div class="tick"><b>&#8212;</b><span><strong>Developer keystore.</strong> Don't put money on this key.</span></div>
       </div>
     </div>
-    <div class="foot"><span>A wallet that overstates what it knows is the thing we are trying to replace.</span><span class="n">07</span></div>
+    <div class="foot"><span>Every line above is checkable from the repo.</span><span class="n">07</span></div>
   </section>
 
   <!-- 9 ------------------------------------------------------------------ -->
