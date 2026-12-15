@@ -363,6 +363,13 @@ SimStatus eita_sim_run(const uint8_t *bundle, uint32_t bundle_len,
     if (R->ws) { eita_ws_free(R->ws); R->ws = NULL; }
     memset(&R->ts, 0, sizeof R->ts);
     memset(R->journal, 0, sizeof R->journal);
+    memset(&R->top, 0, sizeof R->top);
+    memset(R->frames, 0, sizeof R->frames);
+    memset(R->aaddrs, 0, sizeof R->aaddrs);
+    memset(R->aslots, 0, sizeof R->aslots);
+    memset(R->tstore, 0, sizeof R->tstore);
+    memset(R->created, 0, sizeof R->created);
+    memset(R->origs, 0, sizeof R->origs);
     R->ws = eita_ws_new();
     if (!R->ws) return SIM_E_MEMORY;
 

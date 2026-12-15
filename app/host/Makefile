@@ -27,8 +27,9 @@ mutants: | build
 	cp wit_mpt.c build/base.c
 	python3 -I mutants.py
 
-test: build/test_witness
+test: build/test_witness build/test_sim_reuse
 	./build/test_witness
+	./build/test_sim_reuse ../../samples/*.wit
 
 SRCS := witness.c wit_verify.c wit_mpt.c
 
@@ -112,6 +113,17 @@ clean:
 ASM_NATIVE := $(EVM)/handlers.S
 sim: build/sim_check
 	@echo "run: build/sim_check <bundle.wit> [sender]"
+
+# The firmware reuses one static rig for every confirmation, and every other
+# test here runs a single bundle per process — so nothing exercised the second
+# run until this did.
+build/test_sim_reuse: test_sim_reuse.c wit_sim.c wit_host.c wit_create.c $(SRCS) \
+                 $(ENGINE_SRCS) $(ASM_NATIVE) ../wallet/txdecode.c wit_tx.c \
+                 $(LEANC)/keccak.c | build
+	$(CC) $(CFLAGS) $(DEFS) $(INC) -I../wallet -o $@ test_sim_reuse.c wit_sim.c \
+	  wit_host.c wit_create.c $(SRCS) $(ENGINE_SRCS) $(ASM_NATIVE) \
+	  ../wallet/txdecode.c wit_tx.c \
+	  $(LEANC)/keccak.c
 
 build/sim_check: sim_check.c wit_sim.c wit_host.c wit_create.c $(SRCS) \
                  $(ENGINE_SRCS) $(ASM_NATIVE) ../wallet/txdecode.c wit_tx.c \
